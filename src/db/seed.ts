@@ -1,5 +1,5 @@
 // Loads the prototype's fictional sample data. Safe to run more than once.
-import { isNull } from 'drizzle-orm'
+import { and, eq, isNull } from 'drizzle-orm'
 import { hashPassword } from '../auth/password'
 import { db, pool } from './client'
 import { properties, roomTypes, users } from './schema'
@@ -28,7 +28,8 @@ const sampleProperties: {
   description: string
   features: string[]
   categories: string[]
-  distanceKm: number
+  latitude: number
+  longitude: number
   status: 'verified' | 'pending'
   rooms: SampleRoom[]
 }[] = [
@@ -41,7 +42,8 @@ const sampleProperties: {
     description: 'A quiet guesthouse with generous rooms and a leafy courtyard.',
     features: ['Parking', 'Kitchen', 'Backup power'],
     categories: ['Basic', 'Comfort', 'Premium'],
-    distanceKm: 4,
+    latitude: -25.7487,
+    longitude: 28.238,
     status: 'verified',
     rooms: [
       { name: 'Garden Suite', category: 'Comfort', capacity: 2, count: 2, rate: 950, min: 950, max: 1300 },
@@ -57,7 +59,8 @@ const sampleProperties: {
     description: 'A relaxed lodge with spacious rooms and an outdoor pool.',
     features: ['Parking', 'Pets', 'Backup power'],
     categories: ['Comfort', 'Premium', 'Group'],
-    distanceKm: 9,
+    latitude: -23.8885,
+    longitude: 29.4862,
     status: 'verified',
     rooms: [
       { name: 'Family Room', category: 'Comfort', capacity: 6, count: 6, rate: 1250, min: 1100, max: 1600 },
@@ -72,7 +75,8 @@ const sampleProperties: {
     description: 'An easy city stay with a living area and a fully equipped kitchen.',
     features: ['Parking', 'Kitchen', 'Wheelchair accessibility'],
     categories: ['Comfort', 'Premium', 'Group'],
-    distanceKm: 6,
+    latitude: -26.079,
+    longitude: 28.058,
     status: 'verified',
     rooms: [
       {
@@ -95,7 +99,8 @@ const sampleProperties: {
     description: 'A peaceful city retreat with a private kitchen and room to unwind.',
     features: ['Parking', 'Kitchen', 'Backup power'],
     categories: ['Basic', 'Comfort', 'Premium'],
-    distanceKm: 7,
+    latitude: -25.77,
+    longitude: 28.237,
     status: 'verified',
     rooms: [
       { name: 'Courtyard Room', category: 'Comfort', capacity: 2, count: 4, rate: 950, min: 900, max: 1250 },
@@ -110,7 +115,8 @@ const sampleProperties: {
     description: 'A riverside bed and breakfast awaiting verification.',
     features: ['Parking'],
     categories: ['Basic', 'Comfort'],
-    distanceKm: 5,
+    latitude: -25.9969,
+    longitude: 28.1361,
     status: 'pending',
     rooms: [
       { name: 'River Room', category: 'Comfort', capacity: 2, count: 4, rate: 850, min: 800, max: 1100 },
@@ -133,7 +139,14 @@ for (const { rooms, ...property } of sampleProperties) {
     .values({ ...property, ownerId: property.name === 'The Olive Guesthouse' ? owner?.id : undefined })
     .onConflictDoNothing({ target: properties.name })
     .returning({ id: properties.id })
-  if (!inserted) continue
+  if (!inserted) {
+    // Databases seeded before properties had coordinates get them now.
+    await db
+      .update(properties)
+      .set({ latitude: property.latitude, longitude: property.longitude })
+      .where(and(eq(properties.name, property.name), isNull(properties.latitude)))
+    continue
+  }
   await db.insert(roomTypes).values(
     rooms.map(room => ({
       propertyId: inserted.id,

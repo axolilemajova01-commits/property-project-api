@@ -59,8 +59,7 @@ export const properties = pgTable(
     score: text('score'),
     features: text('features').array().notNull().default([]),
     categories: text('categories').array().notNull().default([]),
-    // Distance from the city centre until real geolocation search replaces it.
-    distanceKm: doublePrecision('distance_km').notNull().default(0),
+    // Where the property is. Guest search measures distance from the searched place to here.
     latitude: doublePrecision('latitude'),
     longitude: doublePrecision('longitude'),
     status: propertyStatusEnum('status').notNull().default('pending'),
