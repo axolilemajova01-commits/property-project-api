@@ -26,7 +26,9 @@ export async function cancelOfferExpiry(job: OfferExpiryJob) {
 }
 
 export function startOfferWorker(onExpire: (job: OfferExpiryJob) => Promise<void>) {
-  const worker = new Worker<OfferExpiryJob>(queueName, job => onExpire(job.data), { connection: createRedis('worker') })
+  const worker = new Worker<OfferExpiryJob>(queueName, job => onExpire(job.data), {
+    connection: createRedis('worker'),
+  })
   worker.on('failed', (job, error) => console.error(`[offer-expiry] ${job?.id} failed:`, error.message))
   return worker
 }

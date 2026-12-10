@@ -2,7 +2,7 @@ import type { Server as HttpServer } from 'node:http'
 import { createAdapter } from '@socket.io/redis-adapter'
 import { Server } from 'socket.io'
 import { env } from './env'
-import { createRedis } from './redis'
+import { createRedis, watchRedis } from './redis'
 
 /**
  * Socket.IO rooms:
@@ -13,7 +13,7 @@ import { createRedis } from './redis'
  */
 export function createRealtime(server: HttpServer) {
   const pub = createRedis('socket-pub')
-  const sub = pub.duplicate({ connectionName: 'ntlo-socket-sub' })
+  const sub = watchRedis(pub.duplicate({ connectionName: 'ntlo-socket-sub' }), 'socket-sub')
   const io = new Server(server, {
     cors: { origin: env.WEB_ORIGIN, credentials: true },
     adapter: createAdapter(pub, sub),
