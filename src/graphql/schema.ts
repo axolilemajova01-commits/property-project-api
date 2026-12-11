@@ -1,7 +1,7 @@
 import { createSchema } from 'graphql-yoga'
 import { GraphQLError } from 'graphql'
 import { and, eq, inArray, isNotNull } from 'drizzle-orm'
-import { distanceKm, type Stay } from '@ntlo/shared'
+import { distanceKm, type Stay } from '../shared'
 import { db } from '../db/client'
 import { properties, roomTypes } from '../db/schema'
 import { redis } from '../redis'

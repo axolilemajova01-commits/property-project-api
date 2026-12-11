@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto'
-import type { Role } from '@ntlo/shared'
+import type { Role } from '../shared'
 import { redis } from '../redis'
 
 /**

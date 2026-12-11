@@ -1,19 +1,22 @@
 {
-  "name": "@ntlo/api",
+  "name": "ntlo-api",
   "version": "0.1.0",
   "private": true,
   "type": "module",
   "scripts": {
+    "services:up": "docker compose up -d",
+    "services:down": "docker compose down",
     "dev": "tsx watch --env-file-if-exists=.env src/index.ts",
     "start": "tsx --env-file-if-exists=.env src/index.ts",
     "typecheck": "tsc --noEmit",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "tsx --env-file-if-exists=.env src/db/migrate.ts",
-    "db:seed": "tsx --env-file-if-exists=.env src/db/seed.ts"
+    "db:seed": "tsx --env-file-if-exists=.env src/db/seed.ts",
+    "format": "prettier --write .",
+    "format:check": "prettier --check ."
   },
   "dependencies": {
     "@fastify/cookie": "^11.1.5",
-    "@ntlo/shared": "^0.1.0",
     "@socket.io/redis-adapter": "^8.3.0",
     "bullmq": "^6.7.10",
     "drizzle-orm": "^0.45.4",
@@ -30,6 +33,10 @@
     "@types/pg": "^8.23.1",
     "drizzle-kit": "^0.31.11",
     "tsx": "^4.23.15",
-    "typescript": "^7.0.2"
+    "typescript": "^7.0.2",
+    "prettier": "^3.10.2"
+  },
+  "engines": {
+    "node": ">=22.12"
   }
 }

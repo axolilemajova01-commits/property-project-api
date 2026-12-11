@@ -1,5 +1,5 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
-import { checkPassword } from '@ntlo/shared'
+import { checkPassword } from '../shared'
 import { z } from 'zod'
 import { db } from '../db/client'
 import { users } from '../db/schema'
