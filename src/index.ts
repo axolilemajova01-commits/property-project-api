@@ -1,6 +1,7 @@
 import { env } from './env'
+import { expireOffer, sweepExpiredOffers, useTimers } from './bookings/service'
 import { pool } from './db/client'
-import { offerQueue, startOfferWorker } from './jobs/offers'
+import { cancelOfferExpiry, createOfferQueue, scheduleOfferExpiry, startOfferWorker } from './jobs/offers'
 import { createRealtime } from './realtime'
 import { redis } from './redis'
 import { buildServer } from './server'
@@ -8,22 +9,41 @@ import { buildServer } from './server'
 const app = buildServer()
 const realtime = createRealtime(app.server)
 
-const worker = startOfferWorker(async job => {
-  // Phase 2: load the request, mark the offer expired and send it to the next provider.
-  app.log.info({ job }, 'Offer expired')
-  realtime.notify('admin', `Offer for ${job.ref} expired.`)
+const offerQueue = createOfferQueue()
+useTimers({
+  schedule: (offerId, deadline) => scheduleOfferExpiry(offerQueue, offerId, deadline),
+  cancel: offerId => cancelOfferExpiry(offerQueue, offerId),
+})
+const worker = startOfferWorker(async ({ offerId }) => {
+  const result = await expireOffer(offerId)
+  // Fired a moment early (clock skew): try again shortly; the database decides.
+  if (result === 'early') throw new Error('Offer not due yet')
+  if (result === 'expired') app.log.info({ offerId }, 'Offer expired')
 })
 
+// A backstop for timers lost while Redis was down: expire anything overdue every 30 seconds.
+const sweep = async () => {
+  try {
+    const count = await sweepExpiredOffers()
+    if (count) app.log.info({ count }, 'Expired overdue offers')
+  } catch (error) {
+    app.log.error(error, 'Offer sweep failed')
+  }
+}
+void sweep()
+const sweeper = setInterval(sweep, 30_000)
+
 await app.listen({ port: env.PORT, host: '0.0.0.0' })
-app.log.info(`GraphQL ready at http://localhost:${env.PORT}/graphql`)
+app.log.info(`API ready at http://localhost:${env.PORT}`)
 
 let closing = false
 async function shutdown(signal: string) {
   if (closing) return
   closing = true
   app.log.info(`${signal} received, shutting down`)
-  await worker.close()
-  await offerQueue.close()
+  clearInterval(sweeper)
+  await worker.shutdown()
+  await offerQueue.shutdown()
   await realtime.close()
   await app.close()
   await Promise.allSettled([pool.end(), redis.quit()])

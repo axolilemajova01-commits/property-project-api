@@ -73,12 +73,12 @@ function setSessionCookie(reply: FastifyReply, token: string) {
 }
 
 /** Rejects state-changing requests from other sites. SameSite=Lax already blocks most of these. */
-function fromOurSite(request: FastifyRequest) {
+export function fromOurSite(request: FastifyRequest) {
   const origin = request.headers.origin
   return !origin || origin === env.WEB_ORIGIN
 }
 
-function badRequest(reply: FastifyReply, error: z.ZodError) {
+export function badRequest(reply: FastifyReply, error: z.ZodError) {
   const fields: Record<string, string> = {}
   for (const issue of error.issues) fields[String(issue.path[0] ?? 'form')] ??= issue.message
   return reply.status(400).send({ error: Object.values(fields)[0], fields })

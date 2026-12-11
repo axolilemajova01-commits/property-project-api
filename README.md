@@ -22,7 +22,9 @@ Requires Node.js 22.12+.
    ```
 3. Start the API with `npm run dev`. It runs at http://localhost:4000: GraphQL at `/graphql` (GraphiQL opens in the browser) and health checks at `/health`.
 
-Then start ntlo-web, whose dev server forwards `/auth`, `/graphql` and `/socket.io` to this API.
+Then start ntlo-web (`npm run dev` in that repo, http://localhost:5173), whose dev server forwards `/auth`, `/bookings`, `/graphql` and `/socket.io` to this API.
+
+Run the integration tests with `npm test`. They need Postgres and Redis running and the migrations applied. They use the database in `.env`, create their own accounts and properties around Upington, and delete them afterwards.
 
 ## Accounts
 
@@ -36,6 +38,18 @@ Then start ntlo-web, whose dev server forwards `/auth`, `/graphql` and `/socket.
 ## Stay search
 
 `stays(latitude, longitude, radiusKm)` returns verified properties nearest first, with their distance from the point. Without a point it returns every verified property. Property locations are the `latitude` and `longitude` columns.
+
+## Bookings
+
+Guests request a stay, the server offers it to one eligible provider at a time, and the guest confirms once a provider accepts. The code is in `src/bookings/`.
+
+- `GET /bookings?view=guest|property|admin` lists requests. The view must match the account's role. Guests see their own requests. Providers see requests while one of their properties has the offer or the accepted booking. Admins see all of them.
+- `POST /bookings` with `{type: "submit", key, details}` creates a request (201). Repeating it with the same key returns the same request (200). Reusing the key for different details returns 409.
+- `POST /bookings/:ref/actions` takes `accept`, `decline`, `cancel` or `swap` with the expected property name, or `confirm` with the guest's name.
+- Who is acting comes from the session. The server works out the shortlist, nightly rates, deadlines and totals (rate × nights × rooms, in cents), and ignores any the browser sends.
+- Accepting takes a room hold for each night in the same transaction that rechecks availability, so two requests can't take the last room.
+- Each offer has a BullMQ job (`offer-<id>`) that expires it after `OFFER_RESPONSE_SECONDS` (default 300). A sweep every 30 seconds catches any timer that was lost. A late or repeated job does nothing.
+- Status codes: 401 not signed in, 403 wrong role or view, 404 not yours to see, 409 the request has moved on, 400 or 422 invalid input.
 
 ## Shared code
 

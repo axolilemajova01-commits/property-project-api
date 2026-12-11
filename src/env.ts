@@ -6,11 +6,13 @@ const schema = z.object({
   DATABASE_URL: z.string().url(),
   REDIS_URL: z.string().url(),
   WEB_ORIGIN: z.string().url().default('http://localhost:5173'),
+  /** How long a provider has to respond to an offer. */
+  OFFER_RESPONSE_SECONDS: z.coerce.number().int().min(5).max(86400).default(300),
 })
 
 const parsed = schema.safeParse(process.env)
 if (!parsed.success) {
-  console.error('Invalid environment configuration. Copy apps/api/.env.example to apps/api/.env.')
+  console.error('Invalid environment configuration. Copy .env.example to .env.')
   console.error(z.prettifyError(parsed.error))
   process.exit(1)
 }

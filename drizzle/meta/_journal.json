@@ -15,6 +15,20 @@
       "when": 1796924648843,
       "tag": "0001_aspiring_zaladane",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1796981991829,
+      "tag": "0002_booking_tables",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1796981995027,
+      "tag": "0003_booking_columns",
+      "breakpoints": true
     }
   ]
 }

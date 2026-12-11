@@ -2,11 +2,14 @@ import Fastify from 'fastify'
 import cookie from '@fastify/cookie'
 import { createYoga } from 'graphql-yoga'
 import { authRoutes } from './auth/routes'
+import { bookingRoutes } from './bookings/routes'
 import { env } from './env'
 import { checkHealth, schema } from './graphql/schema'
 
 export function buildServer() {
-  const app = Fastify({ logger: { level: env.NODE_ENV === 'production' ? 'info' : 'debug' } })
+  const app = Fastify({
+    logger: { level: { production: 'info', test: 'warn', development: 'debug' }[env.NODE_ENV] },
+  })
 
   const yoga = createYoga({
     schema,
@@ -25,6 +28,7 @@ export function buildServer() {
 
   app.register(cookie)
   app.register(authRoutes, { prefix: '/auth' })
+  app.register(bookingRoutes, { prefix: '/bookings' })
 
   // Yoga reads multipart bodies itself.
   app.addContentTypeParser('multipart/form-data', {}, (_req, _payload, done) => done(null))
