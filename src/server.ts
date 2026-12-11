@@ -8,7 +8,11 @@ import { checkHealth, schema } from './graphql/schema'
 
 export function buildServer() {
   const app = Fastify({
-    logger: { level: { production: 'info', test: 'warn', development: 'debug' }[env.NODE_ENV] },
+    logger: {
+      level: { production: 'info', test: 'warn', development: 'debug' }[env.NODE_ENV],
+      // Log the process id but not the machine's name.
+      base: { pid: process.pid },
+    },
   })
 
   const yoga = createYoga({
