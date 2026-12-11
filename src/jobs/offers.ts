@@ -4,11 +4,12 @@ import { createRedis } from '../redis'
 /** A delayed job per offer. When it fires, the offer may have passed its response deadline. */
 export type OfferExpiryJob = { offerId: string }
 
-const queueName = 'offer-expiry'
+/** Tests pass their own name so a running dev server's worker doesn't take their jobs. */
+const defaultQueue = 'offer-expiry'
 const jobId = (offerId: string) => 'offer-' + offerId
 
 /** BullMQ doesn't close a connection it was given, so closing here closes both. */
-export function createOfferQueue() {
+export function createOfferQueue(queueName = defaultQueue) {
   const connection = createRedis('queue')
   const queue = new Queue<OfferExpiryJob>(queueName, { connection })
   return Object.assign(queue, {
@@ -44,7 +45,10 @@ export async function cancelOfferExpiry(queue: OfferQueue, offerId: string) {
   await queue.remove(jobId(offerId))
 }
 
-export function startOfferWorker(onExpire: (job: OfferExpiryJob) => Promise<unknown>) {
+export function startOfferWorker(
+  onExpire: (job: OfferExpiryJob) => Promise<unknown>,
+  queueName = defaultQueue,
+) {
   const connection = createRedis('worker')
   const worker = new Worker<OfferExpiryJob>(queueName, job => onExpire(job.data), { connection })
   worker.on('failed', (job, error) => console.error(`[offer-expiry] ${job?.id} failed:`, error.message))

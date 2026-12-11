@@ -373,9 +373,13 @@ describe('booking flow', () => {
     const deadline = new Date(Date.now() + 1000)
     await db.update(offers).set({ deadline }).where(eq(offers.id, offer.id))
 
-    const queue = createOfferQueue()
+    const queueName = 'offer-expiry-test-' + run
+    const queue = createOfferQueue(queueName)
     const handled: string[] = []
-    const worker = startOfferWorker(async ({ offerId }) => handled.push(await expireOffer(offerId)))
+    const worker = startOfferWorker(
+      async ({ offerId }) => handled.push(await expireOffer(offerId)),
+      queueName,
+    )
     try {
       await scheduleOfferExpiry(queue, offer.id, deadline)
       await scheduleOfferExpiry(queue, offer.id, deadline) // Same job id: not added twice.
