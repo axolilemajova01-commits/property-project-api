@@ -1,9 +1,18 @@
 import { and, desc, eq, inArray, isNotNull, or } from 'drizzle-orm'
 import { byNumber, type Stay, type StayRequest, type Status } from '../shared'
 import { db } from '../db/client'
-import { offers, requestCandidates, requestEvents, roomHolds, roomUnits, stayRequests } from '../db/schema'
+import {
+  offers,
+  requestCandidates,
+  requestEvents,
+  roomHolds,
+  roomUnits,
+  stayRequests,
+  users,
+} from '../db/schema'
 import { loadListings, type Listing } from './inventory'
 import { ownedProperties, type Actor } from './service'
+import { todayInSouthAfrica } from './validate'
 
 export type View = 'guest' | 'property' | 'admin'
 /** Which role may use each view. */
@@ -74,7 +83,7 @@ async function visibleRefs(actor: Actor, view: View, owned: Set<string>) {
 async function present(rows: Row[], view: View, owned: Set<string>): Promise<StayRequest[]> {
   if (!rows.length) return []
   const refs = rows.map(row => row.ref)
-  const [candidates, offered, events, held] = await Promise.all([
+  const [candidates, offered, events, held, phones] = await Promise.all([
     db.select().from(requestCandidates).where(inArray(requestCandidates.requestRef, refs)),
     db.select().from(offers).where(inArray(offers.requestRef, refs)).orderBy(offers.sentAt),
     db.select().from(requestEvents).where(inArray(requestEvents.requestRef, refs)).orderBy(requestEvents.id),
@@ -88,7 +97,14 @@ async function present(rows: Row[], view: View, owned: Set<string>): Promise<Sta
       .from(roomHolds)
       .innerJoin(roomUnits, eq(roomUnits.id, roomHolds.roomUnitId))
       .where(inArray(roomHolds.requestRef, refs)),
+    view === 'property'
+      ? db
+          .select({ guestId: users.id, phone: users.phone })
+          .from(users)
+          .where(inArray(users.id, [...new Set(rows.map(row => row.guestId))]))
+      : [],
   ])
+  const today = todayInSouthAfrica()
   const propertyIds = new Set<string>()
   for (const row of candidates) propertyIds.add(row.propertyId)
   for (const row of rows)
@@ -191,6 +207,11 @@ async function present(rows: Row[], view: View, owned: Set<string>): Promise<Sta
     if (deadline !== undefined) request.deadline = deadline
     if (fallback) request.fallback = fallback
     if (row.guestName) request.guestName = row.guestName
+    // So the property can call a guest who is running late, and not once the stay is over.
+    if (row.status === 'confirmed' && row.endDate >= today && sees(row.currentPropertyId)) {
+      const phone = phones.find(item => item.guestId === row.guestId)?.phone
+      if (phone) request.guestPhone = phone
+    }
     if (ending)
       request.cancellation = {
         by: ending.kind === 'booking_cancelled' ? 'guest' : 'property',

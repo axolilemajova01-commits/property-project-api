@@ -985,6 +985,45 @@ describe('booking flow', () => {
     assert.equal((await cancel(other, tomorrow)).status, 200)
   })
 
+  test('a property sees the phone number of a guest only while their booking is confirmed', async () => {
+    const guest = await account('guest')
+    const owner = await account('provider')
+    const stranger = await account('provider')
+    const admin = await account('admin')
+    const name = await property(owner, 'Call', 1, 1)
+    const save = (phone: unknown, who?: Account) => call('PUT', '/auth/me', who, { phone })
+
+    assert.equal((await save('082 123 4567')).status, 401)
+    for (const wrong of ['12345', 'call me', '082 123 45678', '+27 082 123 4567', 5])
+      assert.equal((await save(wrong, guest)).status, 400, String(wrong))
+    assert.equal((await save('+44 20 7946 0000', guest)).body.user.phone, '+442079460000')
+    assert.equal((await save('(082) 123-4567', guest)).body.user.phone, '+27821234567')
+
+    const { ref } = (await submit(guest)).body.request as StayRequest
+    const phoneFor = async (who: Account, view: 'guest' | 'property' | 'admin') =>
+      (await list(who, view)).find(item => item.ref === ref)?.guestPhone
+    assert.equal(await phoneFor(owner, 'property'), undefined, 'not while requested')
+    await act(owner, ref, { type: 'accept', provider: name })
+    assert.equal(await phoneFor(owner, 'property'), undefined, 'not before the guest confirms')
+    await act(guest, ref, { type: 'confirm', name: 'Thandi' })
+    assert.equal(await phoneFor(owner, 'property'), '+27821234567')
+    assert.equal(await phoneFor(stranger, 'property'), undefined)
+    assert.equal(await phoneFor(admin, 'admin'), undefined)
+
+    // Once the stay is over it is hidden again.
+    const past = { startDate: addDays(todayInSouthAfrica(), -4), endDate: addDays(todayInSouthAfrica(), -1) }
+    await db.update(stayRequests).set(past).where(eq(stayRequests.ref, ref))
+    assert.equal(await phoneFor(owner, 'property'), undefined, 'not after check-out')
+    await db
+      .update(stayRequests)
+      .set({ startDate: start, endDate: addDays(start, 3) })
+      .where(eq(stayRequests.ref, ref))
+    await act(guest, ref, { type: 'cancel', provider: name })
+    assert.equal(await phoneFor(owner, 'property'), undefined, 'not after cancelling')
+
+    assert.equal((await save('', guest)).body.user.phone, null)
+  })
+
   test('visitors are told apart behind a proxy, and cannot fake their address', async () => {
     const ip = async (proxies: number) => {
       const server = buildServer({ proxies })

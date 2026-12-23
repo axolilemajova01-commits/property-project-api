@@ -1,5 +1,6 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
-import { checkPassword } from '../shared'
+import { eq } from 'drizzle-orm'
+import { checkPassword, parsePhone } from '../shared'
 import { z } from 'zod'
 import { db } from '../db/client'
 import { users } from '../db/schema'
@@ -34,6 +35,24 @@ const signUpBody = z
   })
 
 const logInBody = z.object({ email, password: z.string().min(1, { error: 'Enter your password.' }).max(128) })
+
+/** An empty phone number removes it. */
+const profileBody = z.object({
+  phone: z
+    .string()
+    .trim()
+    .max(40)
+    .transform((typed, context) => {
+      if (!typed) return null
+      const phone = parsePhone(typed)
+      if (phone) return phone
+      context.addIssue({
+        code: 'custom',
+        message: 'Enter a phone number like 082 123 4567 or +44 20 7946 0000.',
+      })
+      return z.NEVER
+    }),
+})
 
 type PublicUser = {
   id: string
@@ -153,5 +172,14 @@ export async function authRoutes(app: FastifyInstance) {
     const user = await currentUser(request)
     if (!user) return reply.status(401).send({ error: 'Not signed in.' })
     return { user }
+  })
+
+  app.put('/me', async (request, reply) => {
+    const user = await currentUser(request)
+    if (!user) return reply.status(401).send({ error: 'Not signed in.' })
+    const parsed = profileBody.safeParse(request.body)
+    if (!parsed.success) return badRequest(reply, parsed.error)
+    const [saved] = await db.update(users).set(parsed.data).where(eq(users.id, user.id)).returning()
+    return { user: await toPublic(saved) }
   })
 }

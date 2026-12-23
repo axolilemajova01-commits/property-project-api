@@ -28,7 +28,7 @@ Run the integration tests with `npm test`. They need Postgres and Redis running 
 
 ## Accounts
 
-- `POST /auth/signup`, `POST /auth/login`, `POST /auth/logout` and `GET /auth/me` are in `src/auth/`. People sign up as a guest or a property provider; admin accounts can't be created through sign-up.
+- `POST /auth/signup`, `POST /auth/login`, `POST /auth/logout` and `GET /auth/me` are in `src/auth/`. `PUT /auth/me` saves the person's `phone`; a property sees a guest's number only while their booking is confirmed, until check-out. People sign up as a guest or a property provider; admin accounts can't be created through sign-up.
 - Passwords are hashed with scrypt from Node's built-in crypto, and must pass the rules in `src/shared/password.ts`.
 - Sessions live in Redis for 30 days. The browser holds them in an httpOnly, SameSite=Lax cookie named `ntlo_session`.
 - Login and sign-up attempts are rate-limited per IP address and per email.

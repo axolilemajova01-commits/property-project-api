@@ -33,6 +33,8 @@ export type StayRequest = StayDetails & {
   fallback?: Stay
   swapped: boolean
   guestName?: string
+  /** Only the property sees it, from when the guest confirms until they check out. */
+  guestPhone?: string
   /** Set when a confirmed booking was cancelled, rather than a request that was never booked. */
   cancellation?: { by: 'guest' | 'property'; reason?: string }
   history: DispatchEvent[]
