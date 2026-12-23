@@ -6,6 +6,7 @@ import { photoLimits } from '../shared'
 import { BookingError, type Actor } from '../bookings/service'
 import { db } from '../db/client'
 import { auditLog, properties, propertyPhotos, roomTypes } from '../db/schema'
+import { tellAdmins, tellOwner } from '../notifications/service'
 import { lockOwned } from '../properties/service'
 import { removePhotoFile, savePhotoFile } from './storage'
 
@@ -59,7 +60,7 @@ export async function addPhoto(actor: Actor, propertyId: string, roomTypeId: str
   try {
     for (const [i, name] of names.entries()) await savePhotoFile(name, sizes[i])
     await db.transaction(async tx => {
-      await lockOwned(tx, actor, propertyId)
+      const property = await lockOwned(tx, actor, propertyId)
       if (roomTypeId) {
         const [room] = await tx
           .select({ id: roomTypes.id })
@@ -73,6 +74,12 @@ export async function addPhoto(actor: Actor, propertyId: string, roomTypeId: str
         throw new BookingError(409, `You can have up to ${most} photos here. Remove one first.`)
       const position = Math.max(-1, ...existing.map(photo => photo.position)) + 1
       await tx.insert(propertyPhotos).values({ id, propertyId, roomTypeId, position })
+      if (property.status === 'pending' && !roomTypeId && !existing.length)
+        await tellAdmins(tx, {
+          message: `${property.name} now has a photo and is ready for your review.`,
+          page: 'verification',
+          propertyId,
+        })
     })
   } catch (error) {
     await Promise.allSettled(names.map(removePhotoFile))
@@ -121,13 +128,20 @@ export async function removePhoto(actor: Actor, propertyId: string, photoId: str
         throw new BookingError(409, 'Guests need at least one photo of your property. Add another one first.')
     }
     await tx.delete(propertyPhotos).where(eq(propertyPhotos.id, photoId))
-    if (actor.role === 'admin')
+    if (actor.role === 'admin') {
+      await tellOwner(
+        tx,
+        propertyId,
+        `Ntlo removed a photo of ${property.name}. Check your photos and replace it if you need to.`,
+        'photos/' + propertyId,
+      )
       await tx.insert(auditLog).values({
         actorId: actor.userId,
         action: 'property.photo_removed',
         target: propertyId,
         details: { property: property.name, status: 'Photo removed' },
       })
+    }
   })
   await Promise.allSettled(fileNames(photoId).map(removePhotoFile))
 }

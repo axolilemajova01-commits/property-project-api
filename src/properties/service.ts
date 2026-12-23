@@ -4,6 +4,7 @@ import { addDays, amenities, categories, findPlace, propertyTypes } from '../sha
 import type { AuditEntry, ManagedProperty, PropertyStatus, RoomStay } from '../shared'
 import { freeUnits, loadUnits, nightsOf, type Queryable } from '../bookings/inventory'
 import { BookingError, type Actor } from '../bookings/service'
+import { tellAdmins, tellOwner } from '../notifications/service'
 import { loadPhotos, photoUrl } from '../photos/load'
 import { realDate, todayInSouthAfrica } from '../bookings/validate'
 import { db } from '../db/client'
@@ -237,13 +238,20 @@ function propertyValues(input: z.infer<typeof propertyBody>) {
 
 export async function registerProperty(actor: Actor, input: z.infer<typeof propertyBody>) {
   await checkName(db, input.name)
-  const [created] = await db
-    .insert(properties)
-    .values({ ...propertyValues(input), ownerId: actor.userId })
-    .onConflictDoNothing({ target: properties.name })
-    .returning({ id: properties.id })
-  if (!created) throw new BookingError(409, 'That property name was just registered. Use a different name.')
-  return created.id
+  return db.transaction(async tx => {
+    const [created] = await tx
+      .insert(properties)
+      .values({ ...propertyValues(input), ownerId: actor.userId })
+      .onConflictDoNothing({ target: properties.name })
+      .returning({ id: properties.id })
+    if (!created) throw new BookingError(409, 'That property name was just registered. Use a different name.')
+    await tellAdmins(tx, {
+      message: `New property registered: ${input.name}, ${findPlace(input.city)!.name}. It needs a photo before you can approve it.`,
+      page: 'verification',
+      propertyId: created.id,
+    })
+    return created.id
+  })
 }
 
 /** Changes a property that isn't live yet and sends it back for review. */
@@ -257,6 +265,13 @@ export async function editProperty(actor: Actor, id: string, input: z.infer<type
       .update(properties)
       .set({ ...propertyValues(input), status: 'pending', reviewNote: null })
       .where(eq(properties.id, id))
+    // Not for every small change while it is already waiting for review.
+    if (property.status !== 'pending')
+      await tellAdmins(tx, {
+        message: `${input.name} was changed and sent back for review.`,
+        page: 'verification',
+        propertyId: id,
+      })
   })
 }
 
@@ -460,6 +475,17 @@ export async function decide(actor: Actor, id: string, input: z.infer<typeof dec
       target: id,
       details: { property: property.name, status: input.status, reason: input.reason || undefined },
     })
+    const reason = input.reason ? ' ' + input.reason : ''
+    await tellOwner(
+      tx,
+      id,
+      {
+        Verified: `${property.name} is approved. Guests can book it once it has rooms.`,
+        Rejected: `${property.name} was not approved.${reason}`,
+        'More information requested': `Ntlo needs more information about ${property.name}.${reason}`,
+      }[input.status],
+      'properties',
+    )
   })
 }
 

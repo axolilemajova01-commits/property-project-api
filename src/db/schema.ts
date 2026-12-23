@@ -306,6 +306,26 @@ export const bookings = pgTable('bookings', {
   createdAt: createdAt(),
 })
 
+/** What a provider or admin is told. Each person has their own copy, so each has their own read state. */
+export const notifications = pgTable(
+  'notifications',
+  {
+    id: serial('id').primaryKey(),
+    userId: uuid('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    message: text('message').notNull(),
+    /** The page of their workspace it opens. */
+    page: text('page').notNull(),
+    /** What it is about. The notification goes when that does. */
+    requestRef: text('request_ref').references(() => stayRequests.ref, { onDelete: 'cascade' }),
+    propertyId: uuid('property_id').references(() => properties.id, { onDelete: 'cascade' }),
+    at: timestamp('at', { withTimezone: true }).notNull().defaultNow(),
+    readAt: timestamp('read_at', { withTimezone: true }),
+  },
+  table => [index('notifications_user_idx').on(table.userId, table.id)],
+)
+
 export const auditLog = pgTable('audit_log', {
   id: serial('id').primaryKey(),
   actorId: uuid('actor_id').references(() => users.id),

@@ -68,3 +68,13 @@ export const photoLimits = {
   types: ['image/jpeg', 'image/png', 'image/webp'],
 }
 export const propertyTypes = ['Guesthouse', 'Lodge', 'Hotel', 'Bed and breakfast', 'Apartment']
+
+/** Something a provider or admin is told about. */
+export type WorkspaceNotification = {
+  id: number
+  at: number
+  message: string
+  /** The page of their workspace it opens, e.g. 'request/NT-1A2B3C4D'. */
+  page: string
+  read: boolean
+}

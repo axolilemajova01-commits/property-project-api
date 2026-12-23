@@ -9,7 +9,7 @@ import { readdir, rm } from 'node:fs/promises'
 import { after, afterEach, before, describe, test } from 'node:test'
 import { eq, inArray } from 'drizzle-orm'
 import sharp from 'sharp'
-import type { ManagedProperty, StayDetails, StayRequest } from '../src/shared'
+import type { ManagedProperty, StayDetails, StayRequest, WorkspaceNotification } from '../src/shared'
 import { createSession, destroyAllSessions } from '../src/auth/sessions'
 import { sweepExpiredOffers, expireOffer } from '../src/bookings/service'
 import { addDays, findPlace, places, suggestPlaces } from '../src/shared'
@@ -860,6 +860,117 @@ describe('booking flow', () => {
     assert.equal((await remove(admin, b.id)).status, 200)
     const audit = (await call('GET', '/properties/audit', admin)).body.entries
     assert.equal(audit[0].status, 'Photo removed')
+  })
+
+  /** Someone's notifications about this run's properties and requests, oldest first. */
+  const told = async (who: Account) =>
+    ((await call('GET', '/notifications', who)).body.notifications as WorkspaceNotification[]).reverse()
+
+  test('a property is told about each step of a request, and an admin about bookings', async () => {
+    const guest = await account('guest')
+    const admin = await account('admin')
+    const [near, far] = [await account('provider'), await account('provider')]
+    const nearName = await property(near, 'Near', 1)
+    const farName = await property(far, 'Far', 5)
+
+    const { ref } = (await submit(guest)).body.request as StayRequest
+    const [first] = await told(near)
+    assert.match(
+      first.message,
+      new RegExp(`^New stay request for ${nearName}: .* Respond by \\d\\d:\\d\\d\\.$`),
+    )
+    assert.deepEqual([first.page, first.read], ['request/' + ref, false])
+    assert.deepEqual(await told(far), [], 'nobody else hears about it')
+
+    await passDeadline()
+    assert.match((await told(near))[1].message, /^You missed a stay request/)
+    assert.match((await told(far))[0].message, /^New stay request/)
+    await act(far, ref, { type: 'accept', provider: farName })
+    await act(guest, ref, { type: 'confirm', name: 'Thandi' })
+    assert.match((await told(far))[1].message, /^The guest confirmed their booking/)
+    const booked = (await told(admin)).filter(item => item.page === 'request/' + ref)
+    assert.equal(booked.length, 1)
+    assert.match(booked[0].message, new RegExp('^New booking at ' + farName))
+    assert.deepEqual(await told(guest), [])
+
+    // Nobody can take the next one: both properties decline, and only the admin is told how it ended.
+    const next = ((await submit(guest)).body.request as StayRequest).ref
+    await act(near, next, { type: 'decline', provider: nearName })
+    await act(far, next, { type: 'decline', provider: farName })
+    assert.equal((await told(near)).length, 3)
+    const ended = (await told(admin)).filter(item => item.page === 'request/' + next)
+    assert.match(ended[0].message, /^No property could take a request in Upington/)
+  })
+
+  test('a property is told when the guest cancels, runs out of time or swaps to another', async () => {
+    const guest = await account('guest')
+    const [near, far] = [await account('provider'), await account('provider')]
+    const nearName = await property(near, 'Near', 1)
+    const farName = await property(far, 'Far', 5)
+    const last = async (who: Account) => (await told(who)).at(-1)!.message
+    const accepted = async () => {
+      const { ref } = (await submit(guest)).body.request as StayRequest
+      await act(near, ref, { type: 'accept', provider: nearName })
+      return ref
+    }
+
+    await act(guest, await accepted(), { type: 'cancel', provider: nearName })
+    assert.match(await last(near), /^The guest cancelled/)
+
+    await accepted()
+    await passDeadline()
+    assert.match(await last(near), /did not confirm their stay .* in time/)
+
+    const kept = await accepted()
+    await act(guest, kept, { type: 'swap', provider: nearName })
+    assert.match(await last(near), /^A guest is looking for another property/)
+    await act(far, kept, { type: 'decline', provider: farName })
+    assert.match(await last(near), /^The guest is staying with/)
+
+    const swapped = await accepted()
+    await act(guest, swapped, { type: 'swap', provider: nearName })
+    await act(far, swapped, { type: 'accept', provider: farName })
+    assert.match(await last(near), /^The guest chose another property/)
+  })
+
+  test('admins hear about new properties, owners about decisions, and each reads their own', async () => {
+    const admin = await account('admin')
+    const owner = await account('provider')
+    const name = `Told Place ${run}`
+    const body = { name, city: 'Upington', type: 'Lodge', features: [] }
+    const { id } = (await call('POST', '/properties', owner, body)).body.property as ManagedProperty
+    madeProperties.push(id)
+    const about = async (who: Account) => (await told(who)).filter(item => item.message.includes(name))
+
+    await upload(owner, id, await picture().jpeg().toBuffer())
+    await call('PUT', '/properties/' + id, owner, body) // Still pending: nothing new to say.
+    const decide = (status: string, reason = '') =>
+      call('POST', `/properties/${id}/decision`, admin, { status, reason })
+    await decide('Rejected', 'Wrong address.')
+    await call('PUT', '/properties/' + id, owner, body)
+    const adminHeard = (await about(admin)).map(item => item.message)
+    assert.equal(adminHeard.length, 3)
+    assert.match(adminHeard[0], /^New property registered/)
+    assert.match(adminHeard[1], /ready for your review/)
+    assert.match(adminHeard[2], /sent back for review/)
+
+    await decide('Verified')
+    const [rejected, approved] = await about(owner)
+    assert.match(rejected.message, /was not approved\. Wrong address\.$/)
+    assert.match(approved.message, /is approved/)
+
+    // Reading up to the first leaves the second new, and can't touch anyone else's.
+    assert.equal((await call('GET', '/notifications')).status, 401)
+    assert.equal((await call('POST', '/notifications/read', admin, { upTo: approved.id })).status, 200)
+    assert.equal((await call('GET', '/notifications', owner)).body.unread, 2)
+    assert.equal((await call('POST', '/notifications/read', owner, {})).status, 400)
+    const read = await call('POST', '/notifications/read', owner, { upTo: rejected.id })
+    assert.equal(read.body.unread, 1)
+    assert.deepEqual(
+      (await about(owner)).map(item => item.read),
+      [true, false],
+    )
+    assert.equal((await call('POST', '/notifications/read', owner, { id: approved.id })).body.unread, 0)
   })
 
   test('places are found by any usual spelling, and ones that share a name are told apart', () => {

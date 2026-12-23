@@ -4,6 +4,7 @@ import { createYoga } from 'graphql-yoga'
 import { authRoutes } from './auth/routes'
 import { bookingRoutes } from './bookings/routes'
 import { env } from './env'
+import { notificationRoutes } from './notifications/routes'
 import { mediaRoutes } from './photos/routes'
 import { propertyRoutes } from './properties/routes'
 import { checkHealth, schema } from './graphql/schema'
@@ -40,6 +41,7 @@ export function buildServer() {
   app.register(authRoutes, { prefix: '/auth' })
   app.register(bookingRoutes, { prefix: '/bookings' })
   app.register(propertyRoutes, { prefix: '/properties' })
+  app.register(notificationRoutes, { prefix: '/notifications' })
   app.register(mediaRoutes, { prefix: '/media' })
 
   // Yoga reads multipart bodies itself.

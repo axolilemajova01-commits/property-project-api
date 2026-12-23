@@ -69,6 +69,10 @@ Providers run their own properties and admins review them. The code is in `src/p
 
 Only verified properties with at least one room are offered to guests.
 
+## Notifications
+
+Providers and admins are told about things as they happen: new, missed, confirmed and cancelled requests, review decisions, new properties and requests nobody could take. They are saved in the `notifications` table in the same transaction as the change, one per person. `GET /notifications` lists the signed-in person's latest 50 and how many are unread; `POST /notifications/read` marks one as read (`{ id }`), or all up to an id (`{ upTo }`). The code is in `src/notifications/`. Guests' notifications are built by the web app from their requests.
+
 ## Photos
 
 The code is in `src/photos/`. Uploads are checked, turned upright and saved as WebP in two sizes, which drops hidden details such as the GPS location. `GET /media/<id>.webp` and `/media/<id>-small.webp` serve them.

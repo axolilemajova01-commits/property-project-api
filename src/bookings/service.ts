@@ -5,6 +5,7 @@ import { db } from '../db/client'
 import { bookings, offers, properties, requestCandidates, requestEvents, stayRequests } from '../db/schema'
 import { env } from '../env'
 import { freeUnits, holdRooms, loadListings, nightsOf, releaseHolds, type Queryable } from './inventory'
+import { tellAdminsOutcome, tellProperties } from '../notifications/service'
 import type { ActionBody } from './validate'
 
 export type Actor = { userId: string; role: 'guest' | 'provider' | 'admin' }
@@ -122,6 +123,7 @@ async function sendNextOffer(q: Queryable, request: Request, at: Date, effects: 
       .set({ status: 'awaiting_provider', currentPropertyId: next.propertyId, deadline, updatedAt: at })
       .where(eq(stayRequests.ref, request.ref))
     await addEvent(q, request.ref, 'offered', at, next.propertyId)
+    await tellProperties(q, request, 'offered', [next.propertyId], deadline)
     effects.schedule.push({ offerId: offer.id, deadline })
     return
   }
@@ -138,6 +140,7 @@ async function sendNextOffer(q: Queryable, request: Request, at: Date, effects: 
       })
       .where(eq(stayRequests.ref, request.ref))
     await addEvent(q, request.ref, 'kept_original', at, request.fallbackPropertyId)
+    await tellProperties(q, request, 'kept_original', [request.fallbackPropertyId])
     return
   }
   await q
@@ -145,6 +148,7 @@ async function sendNextOffer(q: Queryable, request: Request, at: Date, effects: 
     .set({ status: 'no_match', currentPropertyId: null, deadline: null, updatedAt: at })
     .where(eq(stayRequests.ref, request.ref))
   await addEvent(q, request.ref, 'no_match', at)
+  await tellAdminsOutcome(q, request)
 }
 
 /** Closes the current offer with `outcome` and moves on to the next candidate. */
@@ -159,6 +163,11 @@ async function closeOfferAndAdvance(
 ) {
   await q.update(offers).set({ outcome, respondedAt: at }).where(eq(offers.id, offerId))
   await addEvent(q, request.ref, kind, at, request.currentPropertyId)
+  // A provider who declined knows already.
+  if (outcome !== 'declined')
+    await tellProperties(q, request, outcome === 'expired' ? 'missed' : 'no_room', [
+      request.currentPropertyId,
+    ])
   effects.cancel.push(offerId)
   await sendNextOffer(q, request, at, effects)
 }
@@ -171,6 +180,7 @@ async function lapse(q: Queryable, request: Request, at: Date) {
     .set({ status: 'expired', deadline: null, updatedAt: at })
     .where(eq(stayRequests.ref, request.ref))
   await addEvent(q, request.ref, 'lapsed', at)
+  await tellProperties(q, request, 'lapsed', [request.currentPropertyId])
 }
 
 const sameDetails = (row: Request, details: StayDetails) =>
@@ -349,7 +359,10 @@ export async function actOnRequest(actor: Actor, action: ActionBody, now = new D
         nights,
       })
       // A swap that worked: give back the original property's rooms.
-      if (request.fallbackPropertyId) await releaseHolds(tx, request.ref, request.fallbackPropertyId)
+      if (request.fallbackPropertyId) {
+        await releaseHolds(tx, request.ref, request.fallbackPropertyId)
+        await tellProperties(tx, request, 'swapped_away', [request.fallbackPropertyId])
+      }
       await tx.update(offers).set({ outcome: 'accepted', respondedAt: now }).where(eq(offers.id, offer.id))
       await tx
         .update(stayRequests)
@@ -414,6 +427,8 @@ export async function actOnRequest(actor: Actor, action: ActionBody, now = new D
         .set({ status: 'confirmed', guestName: action.name, deadline: null, updatedAt: now })
         .where(eq(stayRequests.ref, request.ref))
       await addEvent(tx, request.ref, 'confirmed', now)
+      await tellProperties(tx, request, 'confirmed', [current.id])
+      await tellAdminsOutcome(tx, request, current.stay.name)
       return
     }
 
@@ -438,6 +453,7 @@ export async function actOnRequest(actor: Actor, action: ActionBody, now = new D
         })
         .where(eq(stayRequests.ref, request.ref))
       await addEvent(tx, request.ref, 'cancelled', now)
+      await tellProperties(tx, request, 'cancelled', [request.currentPropertyId, request.fallbackPropertyId])
       return
     }
 
@@ -464,6 +480,7 @@ export async function actOnRequest(actor: Actor, action: ActionBody, now = new D
       .where(eq(stayRequests.ref, request.ref))
       .returning()
     await addEvent(tx, request.ref, 'swap_requested', now, request.currentPropertyId)
+    await tellProperties(tx, request, 'swap_requested', [request.currentPropertyId])
     await sendNextOffer(tx, swapping, now, effects)
   })
   await runEffects(effects)
