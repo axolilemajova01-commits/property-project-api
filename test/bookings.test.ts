@@ -12,7 +12,7 @@ import sharp from 'sharp'
 import type { ManagedProperty, StayDetails, StayRequest } from '../src/shared'
 import { createSession, destroyAllSessions } from '../src/auth/sessions'
 import { sweepExpiredOffers, expireOffer } from '../src/bookings/service'
-import { addDays } from '../src/shared'
+import { addDays, findPlace, places, suggestPlaces } from '../src/shared'
 import { todayInSouthAfrica } from '../src/bookings/validate'
 import { db, pool } from '../src/db/client'
 import {
@@ -612,7 +612,7 @@ describe('booking flow', () => {
 
     assert.equal((await call('POST', '/properties', guest, body)).status, 403)
     assert.equal((await call('GET', '/properties')).status, 401)
-    assert.equal((await call('POST', '/properties', owner, { ...body, city: 'Atlantis' })).status, 400)
+    assert.equal((await call('POST', '/properties', owner, { ...body, city: 'Not A Real Town' })).status, 400)
     const created = await call('POST', '/properties', owner, body)
     assert.equal(created.status, 201)
     const place = created.body.property as ManagedProperty
@@ -860,6 +860,26 @@ describe('booking flow', () => {
     assert.equal((await remove(admin, b.id)).status, 200)
     const audit = (await call('GET', '/properties/audit', admin)).body.entries
     assert.equal(audit[0].status, 'Photo removed')
+  })
+
+  test('places are found by any usual spelling, and ones that share a name are told apart', () => {
+    for (const [typed, name] of [
+      ['soshanguve', 'Soshanguve'],
+      ['ga rankuwa', 'Ga-Rankuwa'],
+      ['Port Elizabeth', 'Gqeberha'],
+      ['King Williams Town', 'Qonce'],
+      ['arcadia, pretoria', 'Arcadia, Pretoria'],
+    ])
+      assert.equal(findPlace(typed)?.name, name)
+    // Several places have this name, so the guest has to choose one.
+    assert.equal(findPlace('Arcadia'), undefined)
+    assert.ok(suggestPlaces('Arcadia').length > 1)
+    // Every place can be found by its own name, and is in South Africa.
+    for (const place of places) {
+      assert.equal(findPlace(place.name), place)
+      assert.ok(place.province && place.latitude < -22 && place.latitude > -35, place.name)
+      assert.ok(place.longitude > 16 && place.longitude < 33, place.name)
+    }
   })
 
   test('files that aren’t suitable photos are refused and leave nothing behind', async () => {

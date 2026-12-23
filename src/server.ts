@@ -7,6 +7,10 @@ import { env } from './env'
 import { mediaRoutes } from './photos/routes'
 import { propertyRoutes } from './properties/routes'
 import { checkHealth, schema } from './graphql/schema'
+import { loadPlaces } from './shared'
+
+// Requests and properties are checked against the full list of places.
+await loadPlaces()
 
 export function buildServer() {
   const app = Fastify({

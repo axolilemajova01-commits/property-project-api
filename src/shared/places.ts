@@ -1,6 +1,7 @@
 /** A town, city or suburb a guest can search around. Coordinates are its approximate centre. */
 export type Place = { name: string; province: string; latitude: number; longitude: number }
 
+/** The best-known places, written by hand. loadPlaces adds the rest. */
 export const places: Place[] = [
   // Gauteng
   ['Johannesburg', 'Gauteng', -26.2041, 28.0473],
@@ -13,7 +14,14 @@ export const places: Place[] = [
   ['Centurion', 'Gauteng', -25.8603, 28.1894],
   ['Hatfield', 'Gauteng', -25.7487, 28.238],
   ['Mamelodi', 'Gauteng', -25.72, 28.3958],
+  ['Eersterust', 'Gauteng', -25.71, 28.31],
+  ['Olievenhoutbosch', 'Gauteng', -25.91, 28.09],
+  ['Temba', 'Gauteng', -25.38, 28.27],
+  ['Soshanguve', 'Gauteng', -25.52, 28.1],
   ['Soweto', 'Gauteng', -26.2485, 27.854],
+  ['Cosmo City', 'Gauteng', -26.02, 27.93],
+  ['Thokoza', 'Gauteng', -26.36, 28.14],
+  ['Tembisa', 'Gauteng', -26, 28.227],
   ['Roodepoort', 'Gauteng', -26.1625, 27.8725],
   ['Krugersdorp', 'Gauteng', -26.0858, 27.7764],
   ['Kempton Park', 'Gauteng', -26.1, 28.2333],
@@ -25,6 +33,9 @@ export const places: Place[] = [
   // Western Cape
   ['Cape Town', 'Western Cape', -33.9249, 18.4241],
   ['Camps Bay', 'Western Cape', -33.95, 18.377],
+  ['Khayelitsha', 'Western Cape', -34.039, 18.679],
+  ['Gugulethu', 'Western Cape', -33.983, 18.567],
+  ['Delft', 'Western Cape', -33.97, 18.64],
   ['Stellenbosch', 'Western Cape', -33.9321, 18.8602],
   ['Paarl', 'Western Cape', -33.7342, 18.9621],
   ['Franschhoek', 'Western Cape', -33.9133, 19.1169],
@@ -39,6 +50,8 @@ export const places: Place[] = [
   ['Plettenberg Bay', 'Western Cape', -34.0527, 23.3716],
   // KwaZulu-Natal
   ['Durban', 'KwaZulu-Natal', -29.8587, 31.0218],
+  ['Umlazi', 'KwaZulu-Natal', -29.97, 30.88],
+  ['Amanzimtoti', 'KwaZulu-Natal', -30.05, 30.89],
   ['Umhlanga', 'KwaZulu-Natal', -29.727, 31.0844],
   ['Ballito', 'KwaZulu-Natal', -29.539, 31.2144],
   ['Pietermaritzburg', 'KwaZulu-Natal', -29.6006, 30.3794],
@@ -69,6 +82,8 @@ export const places: Place[] = [
   ['Musina', 'Limpopo', -22.3381, 30.0417],
   // Mpumalanga
   ['Mbombela', 'Mpumalanga', -25.4753, 30.9694],
+  ['KaNyamazane', 'Mpumalanga', -25.47, 31.18],
+  ['Kabokweni', 'Mpumalanga', -25.35, 31.13],
   ['White River', 'Mpumalanga', -25.3319, 31.0089],
   ['Hazyview', 'Mpumalanga', -25.0433, 31.1263],
   ['Sabie', 'Mpumalanga', -25.0978, 30.7795],
@@ -95,21 +110,97 @@ export const places: Place[] = [
   longitude: longitude as number,
 }))
 
-/** The place with exactly this name, ignoring case and extra spaces. */
+/** Other names people still use, and the place each one means. */
+export const otherNames: Record<string, string> = {
+  Joburg: 'Johannesburg',
+  Tshwane: 'Pretoria',
+  Mangaung: 'Bloemfontein',
+  'Port Elizabeth': 'Gqeberha',
+  Uitenhage: 'Kariega',
+  Grahamstown: 'Makhanda',
+  Umtata: 'Mthatha',
+  Komani: 'Queenstown',
+  'King William’s Town': 'Qonce',
+  Gcuwa: 'Butterworth',
+  Nelspruit: 'Mbombela',
+  Witbank: 'Emalahleni',
+  Pietersburg: 'Polokwane',
+  Potgietersrus: 'Mokopane',
+  Warmbaths: 'Bela-Bela',
+  Nylstroom: 'Modimolle',
+  Ellisras: 'Lephalale',
+  Makhado: 'Louis Trichardt',
+  Mafikeng: 'Mahikeng',
+  Thembisa: 'Tembisa',
+  eMlaza: 'Umlazi',
+  eManzimtoti: 'Amanzimtoti',
+}
+
+/** A name as it is compared: no accents, capitals, spaces or punctuation, so "ga rankuwa" is Ga-Rankuwa. */
+export const placeKey = (name: string) =>
+  name
+    .normalize('NFD')
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, '')
+
+/** Every place with what it can be searched by, best known first. */
+const index: { place: Place; keys: string[] }[] = []
+const byKey = new Map<string, Place>()
+function addToIndex(place: Place) {
+  const others = Object.keys(otherNames).filter(other => otherNames[other] === place.name)
+  const keys = [place.name, ...others].map(placeKey)
+  index.push({ place, keys })
+  for (const key of keys) if (!byKey.has(key)) byKey.set(key, place)
+}
+places.forEach(addToIndex)
+
+let loading: Promise<void> | undefined
+/**
+ * Adds the full list, about 13,000 places, to the ones above. It is a separate file because of its size,
+ * so the web app can show its first page without waiting for it.
+ */
+export function loadPlaces() {
+  loading ??= import('./place-list').then(
+    ({ placeList, listProvinces }) => {
+      for (const line of placeList.split('\n')) {
+        const [name, province, latitude, longitude] = line.split('|')
+        const place = {
+          name,
+          province: listProvinces[Number(province)],
+          latitude: Number(latitude),
+          longitude: Number(longitude),
+        }
+        places.push(place)
+        addToIndex(place)
+      }
+    },
+    error => {
+      loading = undefined // So it can be tried again.
+      throw error
+    },
+  )
+  return loading
+}
+
+/** The place with exactly this name, or other name, ignoring case, accents, spaces and punctuation. */
 export function findPlace(name: string) {
-  const wanted = name.trim().toLowerCase()
-  return wanted ? places.find(place => place.name.toLowerCase() === wanted) : undefined
+  return byKey.get(placeKey(name))
 }
 
 /** Up to `limit` places for a search box: names starting with the text first, then names containing it. */
 export function suggestPlaces(text: string, limit = 6) {
-  const wanted = text.trim().toLowerCase()
+  const wanted = placeKey(text)
   if (!wanted) return []
-  const starts = places.filter(place => place.name.toLowerCase().startsWith(wanted))
-  const contains = places.filter(
-    place => !starts.includes(place) && place.name.toLowerCase().includes(wanted),
-  )
-  return [...starts, ...contains].slice(0, limit)
+  const exact = byKey.get(wanted)
+  const starts: Place[] = []
+  const contains: Place[] = []
+  for (const { place, keys } of index) {
+    if (place === exact) continue
+    if (keys.some(key => key.startsWith(wanted))) starts.push(place)
+    else if (contains.length < limit && keys.some(key => key.includes(wanted))) contains.push(place)
+    if (starts.length >= limit) break
+  }
+  return [...(exact ? [exact] : []), ...starts, ...contains].slice(0, limit)
 }
 
 type Point = { latitude: number; longitude: number }

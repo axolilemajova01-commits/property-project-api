@@ -75,6 +75,10 @@ The code is in `src/photos/`. Uploads are checked, turned upright and saved as W
 
 Files are kept in the folder set by `PHOTO_DIR` (default `./uploads`, not in git), so back it up along with the database. Many hosts wipe local files on each deploy: before going live, change `src/photos/storage.ts` to use cloud storage.
 
+## Places
+
+Guests search and properties register with a place from `src/shared/places.ts` (the best known, written by hand) or `src/shared/place-list.ts` (about 12,650 cities, towns, townships and suburbs). The second file is made from the free [GeoNames](https://www.geonames.org) list, which must be credited (CC BY 4.0); the web app does so on its Help page. To add a missing place, put it in `places.ts`. To rebuild the list, follow the steps at the top of `scripts/build-places.ts`.
+
 ## Shared code
 
 `src/shared` holds the password rules, dispatch (matching) rules, the list of searchable places and the shared types. ntlo-web has an identical copy. **When you change a file there, make the same change in the other repo**, or the form and the API will disagree.
