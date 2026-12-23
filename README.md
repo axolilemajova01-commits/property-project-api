@@ -45,7 +45,7 @@ Guests request a stay, the server offers it to one eligible provider at a time, 
 
 - `GET /bookings?view=guest|property|admin` lists requests. The view must match the account's role. Guests see their own requests. Providers see requests while one of their properties has the offer or the accepted booking. Admins see all of them.
 - `POST /bookings` with `{type: "submit", key, details}` creates a request (201). Repeating it with the same key returns the same request (200). Reusing the key for different details returns 409.
-- `POST /bookings/:ref/actions` takes `accept`, `decline`, `cancel` or `swap` with the expected property name, or `confirm` with the guest's name.
+- `POST /bookings/:ref/actions` takes `accept`, `decline`, `cancel` or `swap` with the expected property name, or `confirm` with the guest's name. A confirmed booking can be cancelled until the day before check-in, by the guest or by the property, which must give a `reason`. Its rooms are free again straight away.
 - Who is acting comes from the session. The server works out the shortlist, nightly rates, deadlines and totals (rate × nights × rooms, in cents), and ignores any the browser sends.
 - A request is matched to one room type in the chosen category, and all its rooms come from that type. That room sets the price and the availability.
 - Every room has a number, unique at its property. Accepting gives the request real rooms in the same transaction that rechecks availability. A guest keeps one room for the whole stay, so a stay is only accepted when enough rooms are free on every night of it. A room is free again on check-out day.

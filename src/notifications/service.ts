@@ -64,6 +64,8 @@ const requestMessages = {
   lapsed: (name: string, stay: string) =>
     `The guest did not confirm their stay at ${name} in time: ${stay}. Their room is free again.`,
   cancelled: (name: string, stay: string) => `The guest cancelled their request for ${name}: ${stay}.`,
+  booking_cancelled: (name: string, stay: string) =>
+    `The guest cancelled their booking at ${name}: ${stay}. Their room is free again.`,
 }
 /** Requests the owner can still open after being told. */
 const stillTheirs = new Set([
@@ -73,6 +75,7 @@ const stillTheirs = new Set([
   'kept_original',
   'lapsed',
   'cancelled',
+  'booking_cancelled',
 ])
 
 const stayOf = (request: Request) =>
@@ -106,6 +109,23 @@ export async function tellAdminsOutcome(q: Queryable, request: Request, property
     message: propertyName
       ? `New booking at ${propertyName}: ${stayOf(request)}.`
       : `No property could take a request in ${request.destination}: ${stayOf(request)}.`,
+    page: 'request/' + request.ref,
+    requestRef: request.ref,
+  })
+}
+
+/** Tells admins a confirmed booking was cancelled, and by whom. */
+export async function tellAdminsCancelled(
+  q: Queryable,
+  request: Request,
+  propertyName: string,
+  by: 'guest' | 'property',
+) {
+  await tellAdmins(q, {
+    message:
+      by === 'guest'
+        ? `A guest cancelled their booking at ${propertyName}: ${stayOf(request)}.`
+        : `${propertyName} cancelled a guest’s booking: ${stayOf(request)}.`,
     page: 'request/' + request.ref,
     requestRef: request.ref,
   })

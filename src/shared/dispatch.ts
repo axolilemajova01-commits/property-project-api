@@ -33,8 +33,12 @@ export type StayRequest = StayDetails & {
   fallback?: Stay
   swapped: boolean
   guestName?: string
+  /** Set when a confirmed booking was cancelled, rather than a request that was never booked. */
+  cancellation?: { by: 'guest' | 'property'; reason?: string }
   history: DispatchEvent[]
 }
+/** A confirmed booking can be cancelled, by the guest or the property, until the day before check-in. */
+export const canCancelBooking = (checkIn: string, today: string) => today < checkIn
 export const nightsFor = (details: StayDetails) =>
   Math.round((Date.parse(details.end) - Date.parse(details.start)) / 86400000)
 export const priceFor = (request: StayRequest) =>

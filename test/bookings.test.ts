@@ -933,6 +933,58 @@ describe('booking flow', () => {
     assert.match(await last(near), /^The guest chose another property/)
   })
 
+  test('a guest or property can cancel a confirmed booking until the day before check-in', async () => {
+    const guest = await account('guest')
+    const other = await account('guest')
+    const stranger = await account('provider')
+    const owner = await account('provider')
+    const admin = await account('admin')
+    const name = await property(owner, 'Only', 1, 1)
+    const book = async (who: Account, stay = details()) => {
+      const { ref } = (await submit(who, stay)).body.request as StayRequest
+      await act(owner, ref, { type: 'accept', provider: name })
+      assert.equal((await act(who, ref, { type: 'confirm', name: 'Thandi' })).status, 200)
+      return ref
+    }
+    const cancel = (who: Account, ref: string, reason?: string) =>
+      act(who, ref, { type: 'cancel', provider: name, ...(reason === undefined ? {} : { reason }) })
+
+    // The guest cancels: the only room is free again, and the property and admin are told.
+    const first = await book(guest)
+    assert.equal((await cancel(other, first)).status, 404)
+    assert.equal((await cancel(stranger, first, 'Mine now')).status, 404)
+    const gone = await cancel(guest, first)
+    assert.equal(gone.status, 200)
+    assert.equal(gone.body.request.status, 'Cancelled')
+    assert.deepEqual(gone.body.request.cancellation, { by: 'guest' })
+    assert.equal((await cancel(guest, first)).status, 409, 'only once')
+    assert.match((await told(owner)).at(-1)!.message, /^The guest cancelled their booking/)
+    const heard = (await told(admin)).filter(item => item.page === 'request/' + first)
+    assert.match(heard.at(-1)!.message, /^A guest cancelled their booking/)
+    const [booking] = await db.select().from(bookings).where(eq(bookings.requestRef, first))
+    assert.equal(booking.status, 'cancelled')
+    assert.equal((await db.select().from(roomHolds).where(eq(roomHolds.requestRef, first))).length, 0)
+
+    // Someone else books the same nights. The property must give a reason, which the guest sees.
+    const second = await book(other)
+    assert.equal((await cancel(owner, second)).status, 400)
+    assert.equal((await cancel(owner, second, '  ')).status, 400)
+    assert.equal((await cancel(owner, second, 'Burst pipe in the room.')).status, 200)
+    const [seen] = await list(other, 'guest')
+    assert.deepEqual(seen.cancellation, { by: 'property', reason: 'Burst pipe in the room.' })
+    assert.equal(seen.provider?.name, name)
+    assert.match(seen.history.at(-1)!.message, /cancelled the booking\. Reason: Burst pipe in the room\.$/)
+
+    // Too late on the check-in day, for both of them.
+    const today = todayInSouthAfrica()
+    const last = await book(guest, details({ start: today, end: addDays(today, 1) }))
+    assert.equal((await cancel(guest, last)).status, 409)
+    assert.equal((await cancel(owner, last, 'Too late')).status, 409)
+    // The day before is fine.
+    const tomorrow = await book(other, details({ start: addDays(today, 1), end: addDays(today, 2) }))
+    assert.equal((await cancel(other, tomorrow)).status, 200)
+  })
+
   test('admins hear about new properties, owners about decisions, and each reads their own', async () => {
     const admin = await account('admin')
     const owner = await account('provider')

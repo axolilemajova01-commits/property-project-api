@@ -1,12 +1,12 @@
 import { randomBytes } from 'node:crypto'
 import { and, asc, eq, inArray, lte } from 'drizzle-orm'
-import { fittingRooms, matchingStays, type StayDetails } from '../shared'
+import { canCancelBooking, fittingRooms, matchingStays, type StayDetails } from '../shared'
 import { db } from '../db/client'
 import { bookings, offers, properties, requestCandidates, requestEvents, stayRequests } from '../db/schema'
 import { env } from '../env'
 import { freeUnits, holdRooms, loadListings, nightsOf, releaseHolds, type Queryable } from './inventory'
-import { tellAdminsOutcome, tellProperties } from '../notifications/service'
-import type { ActionBody } from './validate'
+import { tellAdminsCancelled, tellAdminsOutcome, tellProperties } from '../notifications/service'
+import { todayInSouthAfrica, type ActionBody } from './validate'
 
 export type Actor = { userId: string; role: 'guest' | 'provider' | 'admin' }
 type Request = typeof stayRequests.$inferSelect
@@ -283,6 +283,34 @@ export async function ownedProperties(q: Queryable, userId: string) {
   )
 }
 
+/** Cancels a confirmed booking and gives its rooms back. The caller has checked who is asking. */
+async function cancelBooking(
+  q: Queryable,
+  request: Request,
+  property: { id: string; name: string },
+  by: 'guest' | 'property',
+  at: Date,
+  reason?: string,
+) {
+  if (!canCancelBooking(request.startDate, todayInSouthAfrica(at)))
+    throw new BookingError(409, 'A booking can only be cancelled until the day before check-in.')
+  await releaseHolds(q, request.ref)
+  await q.update(bookings).set({ status: 'cancelled' }).where(eq(bookings.requestRef, request.ref))
+  await q
+    .update(stayRequests)
+    .set({ status: 'cancelled', updatedAt: at })
+    .where(eq(stayRequests.ref, request.ref))
+  await q.insert(requestEvents).values({
+    requestRef: request.ref,
+    kind: by === 'guest' ? 'booking_cancelled' : 'property_cancelled',
+    at,
+    propertyId: property.id,
+    detail: reason,
+  })
+  if (by === 'guest') await tellProperties(q, request, 'booking_cancelled', [property.id])
+  await tellAdminsCancelled(q, request, property.name, by)
+}
+
 /**
  * Applies a guest's or provider's action. Ownership and offer identity are checked against the
  * database; the property name from the browser is only an expected value for the current offer.
@@ -380,6 +408,18 @@ export async function actOnRequest(actor: Actor, action: ActionBody, now = new D
       return
     }
 
+    if (action.type === 'cancel' && actor.role === 'provider') {
+      const owned = await ownedProperties(tx, actor.userId)
+      if (!current || !owned.has(current.id)) throw new BookingError(404, 'Stay request not found.')
+      if (request.status !== 'confirmed')
+        throw new BookingError(409, 'Only a confirmed booking can be cancelled by the property.')
+      expect(action.provider)
+      if (!action.reason) throw new BookingError(400, 'Tell the guest why you are cancelling.')
+      const property = { id: current.id, name: current.stay.name }
+      await cancelBooking(tx, request, property, 'property', now, action.reason)
+      return
+    }
+
     // Guest actions: only on the guest's own requests.
     if (actor.role !== 'guest') throw new BookingError(403, 'Only the guest can change this request.')
     if (request.guestId !== actor.userId) throw new BookingError(404, 'Stay request not found.')
@@ -429,6 +469,12 @@ export async function actOnRequest(actor: Actor, action: ActionBody, now = new D
       await addEvent(tx, request.ref, 'confirmed', now)
       await tellProperties(tx, request, 'confirmed', [current.id])
       await tellAdminsOutcome(tx, request, current.stay.name)
+      return
+    }
+
+    if (action.type === 'cancel' && request.status === 'confirmed' && current) {
+      expect(action.provider)
+      await cancelBooking(tx, request, { id: current.id, name: current.stay.name }, 'guest', now)
       return
     }
 

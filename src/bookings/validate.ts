@@ -87,9 +87,16 @@ export const submitBody = z.object({
 export const stayRef = z.string().regex(/^NT-[0-9A-F]{8}$/)
 export const actionBody = z.discriminatedUnion('type', [
   z.object({
-    type: z.enum(['accept', 'decline', 'swap', 'cancel']),
+    type: z.enum(['accept', 'decline', 'swap']),
     ref: stayRef,
     provider: z.string().trim().min(1).max(200),
+  }),
+  z.object({
+    type: z.literal('cancel'),
+    ref: stayRef,
+    provider: z.string().trim().min(1).max(200),
+    /** Why a property is cancelling a booking. The guest sees it. */
+    reason: z.string().trim().max(300).optional(),
   }),
   z.object({ type: z.literal('confirm'), ref: stayRef, name: z.string().trim().min(2).max(100) }),
 ])

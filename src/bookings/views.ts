@@ -31,6 +31,8 @@ const message = (kind: string, name: string, detail: string | null) =>
     kept_original: 'No alternate accepted. The original match was kept.',
     no_match: 'No eligible providers remain for this request.',
     cancelled: 'Guest cancelled the request.',
+    booking_cancelled: 'Guest cancelled the booking.',
+    property_cancelled: `${name} cancelled the booking. Reason: ${detail}`,
     lapsed: 'The guest did not confirm in time. The rooms were released.',
     confirmed: 'Guest confirmed the booking.',
     moved: `Room changed from ${detail}.`,
@@ -110,7 +112,10 @@ async function present(rows: Row[], view: View, owned: Set<string>): Promise<Sta
         distance: candidate?.distanceKm,
       }
     }
-    const accepted = ['accepted', 'confirmed', 'expired'].includes(row.status)
+    const accepted = ['accepted', 'confirmed', 'expired', 'cancelled'].includes(row.status)
+    const ending = events.find(
+      e => e.requestRef === row.ref && ['booking_cancelled', 'property_cancelled'].includes(e.kind),
+    )
     // A property is offered at most one room per request, so its offer says which.
     const roomAt = (id: string | null) => {
       const offer = offered.find(o => o.requestRef === row.ref && o.propertyId === id)
@@ -186,6 +191,11 @@ async function present(rows: Row[], view: View, owned: Set<string>): Promise<Sta
     if (deadline !== undefined) request.deadline = deadline
     if (fallback) request.fallback = fallback
     if (row.guestName) request.guestName = row.guestName
+    if (ending)
+      request.cancellation = {
+        by: ending.kind === 'booking_cancelled' ? 'guest' : 'property',
+        reason: ending.detail ?? undefined,
+      }
     if (!request.provider) delete request.provider
     return request
   })
