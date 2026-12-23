@@ -23,7 +23,7 @@ export const detailsShape = z.object({
   distance: z.number(),
 })
 
-const realDate = (value: string) => {
+export const realDate = (value: string) => {
   const date = new Date(value + 'T12:00:00Z')
   return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value
 }

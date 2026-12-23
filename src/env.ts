@@ -8,6 +8,8 @@ const schema = z.object({
   WEB_ORIGIN: z.string().url().default('http://localhost:5173'),
   /** How long a provider has to respond to an offer. */
   OFFER_RESPONSE_SECONDS: z.coerce.number().int().min(5).max(86400).default(300),
+  /** How long a guest has to confirm after a property accepts, or until the check-in day ends if sooner. */
+  CONFIRM_WINDOW_SECONDS: z.coerce.number().int().min(60).max(604800).default(86400),
 })
 
 const parsed = schema.safeParse(process.env)

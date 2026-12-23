@@ -18,13 +18,20 @@ import {
 // Money is stored as integer cents (ZAR) to avoid floating-point rounding.
 
 export const roleEnum = pgEnum('role', ['guest', 'provider', 'admin'])
-export const propertyStatusEnum = pgEnum('property_status', ['pending', 'verified', 'rejected', 'suspended'])
+export const propertyStatusEnum = pgEnum('property_status', [
+  'pending',
+  'verified',
+  'rejected',
+  'suspended',
+  'info_requested',
+])
 export const requestStatusEnum = pgEnum('request_status', [
   'awaiting_provider',
   'accepted',
   'confirmed',
   'no_match',
   'cancelled',
+  'expired',
 ])
 export const offerOutcomeEnum = pgEnum('offer_outcome', [
   'pending',
@@ -59,11 +66,12 @@ export const properties = pgTable(
     image: text('image'),
     score: text('score'),
     features: text('features').array().notNull().default([]),
-    categories: text('categories').array().notNull().default([]),
     // Where the property is. Guest search measures distance from the searched place to here.
     latitude: doublePrecision('latitude'),
     longitude: doublePrecision('longitude'),
     status: propertyStatusEnum('status').notNull().default('pending'),
+    /** Why an admin rejected it or asked for more information. */
+    reviewNote: text('review_note'),
     createdAt: createdAt(),
   },
   table => [index('properties_city_idx').on(table.city)],
@@ -126,7 +134,7 @@ export const stayRequests = pgTable(
     fallbackPropertyId: uuid('fallback_property_id').references(() => properties.id),
     /** Set while a swap is running: only candidates at this nightly rate are offered. */
     swapRateCents: integer('swap_rate_cents'),
-    /** Deadline of the current offer. */
+    /** Deadline of the current offer, or, once accepted, when the guest must confirm by. */
     deadline: timestamp('deadline', { withTimezone: true }),
     swapped: boolean('swapped').notNull().default(false),
     /** Nightly rate per room agreed when the property accepted. */
@@ -142,7 +150,7 @@ export const stayRequests = pgTable(
   ],
 )
 
-/** The shortlist worked out on the server at submission, nearest first, with each rate at that time. */
+/** Rooms that suit a request, worked out at submission: nearest, then cheapest, with each rate at that time. */
 export const requestCandidates = pgTable(
   'request_candidates',
   {
@@ -152,11 +160,14 @@ export const requestCandidates = pgTable(
     propertyId: uuid('property_id')
       .notNull()
       .references(() => properties.id),
+    roomTypeId: uuid('room_type_id')
+      .notNull()
+      .references(() => roomTypes.id),
     position: integer('position').notNull(),
     distanceKm: doublePrecision('distance_km').notNull(),
     rateCents: integer('rate_cents').notNull(),
   },
-  table => [primaryKey({ columns: [table.requestRef, table.propertyId] })],
+  table => [primaryKey({ columns: [table.requestRef, table.roomTypeId] })],
 )
 
 /** Every offer sent to a provider. */
@@ -170,6 +181,9 @@ export const offers = pgTable(
     propertyId: uuid('property_id')
       .notNull()
       .references(() => properties.id),
+    roomTypeId: uuid('room_type_id')
+      .notNull()
+      .references(() => roomTypes.id),
     sentAt: timestamp('sent_at', { withTimezone: true }).notNull().defaultNow(),
     deadline: timestamp('deadline', { withTimezone: true }).notNull(),
     respondedAt: timestamp('responded_at', { withTimezone: true }),
@@ -183,7 +197,7 @@ export const offers = pgTable(
 )
 
 /**
- * Rooms taken per property and night, by an accepted request (a hold) or a confirmed booking.
+ * Rooms taken per room type and night, by an accepted request (a hold) or a confirmed booking.
  * The primary key stops one request holding the same night twice.
  */
 export const roomHolds = pgTable(
@@ -195,12 +209,15 @@ export const roomHolds = pgTable(
     propertyId: uuid('property_id')
       .notNull()
       .references(() => properties.id),
+    roomTypeId: uuid('room_type_id')
+      .notNull()
+      .references(() => roomTypes.id),
     night: date('night', { mode: 'string' }).notNull(),
     rooms: integer('rooms').notNull(),
   },
   table => [
-    primaryKey({ columns: [table.requestRef, table.propertyId, table.night] }),
-    index('room_holds_property_night_idx').on(table.propertyId, table.night),
+    primaryKey({ columns: [table.requestRef, table.roomTypeId, table.night] }),
+    index('room_holds_room_night_idx').on(table.roomTypeId, table.night),
   ],
 )
 
@@ -233,6 +250,9 @@ export const bookings = pgTable('bookings', {
   propertyId: uuid('property_id')
     .notNull()
     .references(() => properties.id),
+  roomTypeId: uuid('room_type_id')
+    .notNull()
+    .references(() => roomTypes.id),
   guestName: text('guest_name').notNull(),
   startDate: date('start_date', { mode: 'string' }).notNull(),
   endDate: date('end_date', { mode: 'string' }).notNull(),

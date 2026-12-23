@@ -1,8 +1,17 @@
+/** One kind of room at a property, e.g. two Comfort rooms at R 950. */
+export type RoomOption = {
+  category: string
+  capacity: number
+  count: number
+  /** Per room per night, in rand. */
+  rate: number
+}
 export type Stay = {
   name: string
   city: string
   image: string
   type: string
+  /** The cheapest room's nightly rate. In search results and requests, the rate of the room that fits. */
   rate: number
   score: string
   text: string
@@ -10,6 +19,7 @@ export type Stay = {
   capacity: number
   rooms: number
   categories: string[]
+  roomTypes: RoomOption[]
   latitude: number
   longitude: number
   /** Kilometres from the place the guest searched for. Set by matchingStays. */

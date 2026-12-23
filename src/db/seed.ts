@@ -27,7 +27,6 @@ const sampleProperties: {
   score: string
   description: string
   features: string[]
-  categories: string[]
   latitude: number
   longitude: number
   status: 'verified' | 'pending'
@@ -41,7 +40,6 @@ const sampleProperties: {
     score: '4.9',
     description: 'A quiet guesthouse with generous rooms and a leafy courtyard.',
     features: ['Parking', 'Kitchen', 'Backup power'],
-    categories: ['Basic', 'Comfort', 'Premium'],
     latitude: -25.7487,
     longitude: 28.238,
     status: 'verified',

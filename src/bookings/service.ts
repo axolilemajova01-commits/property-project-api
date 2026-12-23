@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto'
-import { and, asc, eq, lte } from 'drizzle-orm'
-import { matchingStays, type StayDetails } from '../shared'
+import { and, asc, eq, inArray, lte } from 'drizzle-orm'
+import { fittingRooms, matchingStays, type StayDetails } from '../shared'
 import { db } from '../db/client'
 import { bookings, offers, properties, requestCandidates, requestEvents, stayRequests } from '../db/schema'
 import { env } from '../env'
@@ -40,6 +40,11 @@ async function runEffects(effects: Effects) {
 }
 
 const responseWindowMs = () => env.OFFER_RESPONSE_SECONDS * 1000
+/** When a guest must confirm an accepted request: after the window, or when the check-in day ends if sooner. */
+function confirmBy(startDate: string, at: Date) {
+  const checkInDayEnds = Date.parse(startDate + 'T00:00:00+02:00') + 24 * 60 * 60 * 1000
+  return new Date(Math.min(at.getTime() + env.CONFIRM_WINDOW_SECONDS * 1000, checkInDayEnds))
+}
 const newRef = () => 'NT-' + randomBytes(4).toString('hex').toUpperCase()
 
 async function addEvent(q: Queryable, ref: string, kind: string, at: Date, propertyId?: string | null) {
@@ -61,9 +66,8 @@ async function pendingOffer(q: Queryable, ref: string) {
 }
 
 /**
- * Sends the request to the nearest candidate not yet offered that is still verified and has room
- * (during a swap, only candidates at the swap rate). With none left, a swap falls back to the
- * original match; otherwise the request ends as No match.
+ * The next room to offer: at the nearest property not yet offered that is still verified and has
+ * space (during a swap, only rooms at the swap rate).
  */
 async function nextCandidate(q: Queryable, request: Request, swapRateCents: number | null) {
   const candidates = await q
@@ -89,24 +93,35 @@ async function nextCandidate(q: Queryable, request: Request, swapRateCents: numb
     const listing = listings.get(candidate.propertyId)
     if (!listing?.verified || offered.has(candidate.propertyId)) continue
     if (swapRateCents !== null && candidate.rateCents !== swapRateCents) continue
-    if (await hasSpace(q, listing, nights, request.rooms, request.ref)) return listing
+    const room = listing.rooms.find(item => item.id === candidate.roomTypeId)
+    if (room && (await hasSpace(q, room, nights, request.rooms, request.ref))) return candidate
   }
   return undefined
 }
 
+/**
+ * Offers the next room. With none left, a swap falls back to the original match; otherwise the
+ * request ends as No match.
+ */
 async function sendNextOffer(q: Queryable, request: Request, at: Date, effects: Effects) {
-  const listing = await nextCandidate(q, request, request.swapRateCents)
-  if (listing) {
+  const next = await nextCandidate(q, request, request.swapRateCents)
+  if (next) {
     const deadline = new Date(at.getTime() + responseWindowMs())
     const [offer] = await q
       .insert(offers)
-      .values({ requestRef: request.ref, propertyId: listing.id, sentAt: at, deadline })
+      .values({
+        requestRef: request.ref,
+        propertyId: next.propertyId,
+        roomTypeId: next.roomTypeId,
+        sentAt: at,
+        deadline,
+      })
       .returning({ id: offers.id })
     await q
       .update(stayRequests)
-      .set({ status: 'awaiting_provider', currentPropertyId: listing.id, deadline, updatedAt: at })
+      .set({ status: 'awaiting_provider', currentPropertyId: next.propertyId, deadline, updatedAt: at })
       .where(eq(stayRequests.ref, request.ref))
-    await addEvent(q, request.ref, 'offered', at, listing.id)
+    await addEvent(q, request.ref, 'offered', at, next.propertyId)
     effects.schedule.push({ offerId: offer.id, deadline })
     return
   }
@@ -118,7 +133,7 @@ async function sendNextOffer(q: Queryable, request: Request, at: Date, effects: 
         currentPropertyId: request.fallbackPropertyId,
         fallbackPropertyId: null,
         swapRateCents: null,
-        deadline: null,
+        deadline: confirmBy(request.startDate, at),
         updatedAt: at,
       })
       .where(eq(stayRequests.ref, request.ref))
@@ -146,6 +161,16 @@ async function closeOfferAndAdvance(
   await addEvent(q, request.ref, kind, at, request.currentPropertyId)
   effects.cancel.push(offerId)
   await sendNextOffer(q, request, at, effects)
+}
+
+/** Closes an accepted request the guest didn't confirm in time, and gives the rooms back. */
+async function lapse(q: Queryable, request: Request, at: Date) {
+  await releaseHolds(q, request.ref)
+  await q
+    .update(stayRequests)
+    .set({ status: 'expired', deadline: null, updatedAt: at })
+    .where(eq(stayRequests.ref, request.ref))
+  await addEvent(q, request.ref, 'lapsed', at)
 }
 
 const sameDetails = (row: Request, details: StayDetails) =>
@@ -207,14 +232,19 @@ export async function submitRequest(guestId: string, key: string, details: StayD
         details,
         listings.map(listing => listing.stay),
       )
-      if (shortlist.length)
+      const rooms = shortlist.flatMap(stay => {
+        const listing = byName.get(stay.name)!
+        return fittingRooms(details, listing.rooms).map(room => ({ stay, listing, room }))
+      })
+      if (rooms.length)
         await tx.insert(requestCandidates).values(
-          shortlist.map((stay, position) => ({
+          rooms.map(({ stay, listing, room }, position) => ({
             requestRef: ref,
-            propertyId: byName.get(stay.name)!.id,
+            propertyId: listing.id,
+            roomTypeId: room.id,
             position,
             distanceKm: stay.distance,
-            rateCents: byName.get(stay.name)!.rateCents,
+            rateCents: room.rateCents,
           })),
         )
       await addEvent(tx, ref, 'submitted', now)
@@ -300,7 +330,8 @@ export async function actOnRequest(actor: Actor, action: ActionBody, now = new D
         .where(eq(properties.id, offer.propertyId))
         .for('update')
       const listing = (await loadListings(tx, [offer.propertyId]))[0]
-      if (!listing?.verified || !(await hasSpace(tx, listing, nights, request.rooms, request.ref))) {
+      const room = listing?.rooms.find(item => item.id === offer.roomTypeId)
+      if (!listing?.verified || !room || !(await hasSpace(tx, room, nights, request.rooms, request.ref))) {
         await closeOfferAndAdvance(tx, request, offer.id, 'withdrawn', 'ineligible', now, effects)
         conflict = 'The rooms for these dates are no longer available.'
         return
@@ -308,10 +339,14 @@ export async function actOnRequest(actor: Actor, action: ActionBody, now = new D
       const [candidate] = await tx
         .select()
         .from(requestCandidates)
-        .where(
-          and(eq(requestCandidates.requestRef, request.ref), eq(requestCandidates.propertyId, listing.id)),
-        )
-      await holdRooms(tx, request.ref, listing.id, nights, request.rooms)
+        .where(and(eq(requestCandidates.requestRef, request.ref), eq(requestCandidates.roomTypeId, room.id)))
+      await holdRooms(tx, {
+        ref: request.ref,
+        propertyId: listing.id,
+        roomTypeId: room.id,
+        nights,
+        rooms: request.rooms,
+      })
       // A swap that worked: give back the original property's rooms.
       if (request.fallbackPropertyId) await releaseHolds(tx, request.ref, request.fallbackPropertyId)
       await tx.update(offers).set({ outcome: 'accepted', respondedAt: now }).where(eq(offers.id, offer.id))
@@ -319,7 +354,7 @@ export async function actOnRequest(actor: Actor, action: ActionBody, now = new D
         .update(stayRequests)
         .set({
           status: 'accepted',
-          deadline: null,
+          deadline: confirmBy(request.startDate, now),
           fallbackPropertyId: null,
           swapRateCents: null,
           acceptedRateCents: candidate.rateCents,
@@ -335,10 +370,27 @@ export async function actOnRequest(actor: Actor, action: ActionBody, now = new D
     if (actor.role !== 'guest') throw new BookingError(403, 'Only the guest can change this request.')
     if (request.guestId !== actor.userId) throw new BookingError(404, 'Stay request not found.')
 
+    // An acceptance the guest left too long: release it now rather than waiting for the sweep.
+    if (request.status === 'accepted' && request.deadline && request.deadline <= now) {
+      await lapse(tx, request, now)
+      conflict = 'The time to confirm this booking has passed. Send a new request.'
+      return
+    }
+
     if (action.type === 'confirm') {
       if (request.status === 'confirmed') return // Already confirmed: return it, book nothing new.
       if (request.status !== 'accepted' || !current || request.acceptedRateCents === null)
         throw new BookingError(409, 'Only an accepted request can be confirmed.')
+      const [accepted] = await tx
+        .select({ roomTypeId: offers.roomTypeId })
+        .from(offers)
+        .where(
+          and(
+            eq(offers.requestRef, request.ref),
+            eq(offers.propertyId, current.id),
+            eq(offers.outcome, 'accepted'),
+          ),
+        )
       const totalCents = request.acceptedRateCents * nights.length * request.rooms
       await tx
         .insert(bookings)
@@ -346,6 +398,7 @@ export async function actOnRequest(actor: Actor, action: ActionBody, now = new D
           requestRef: request.ref,
           guestId: request.guestId,
           propertyId: current.id,
+          roomTypeId: accepted.roomTypeId,
           guestName: action.name,
           startDate: request.startDate,
           endDate: request.endDate,
@@ -357,7 +410,7 @@ export async function actOnRequest(actor: Actor, action: ActionBody, now = new D
         .onConflictDoNothing({ target: bookings.requestRef })
       await tx
         .update(stayRequests)
-        .set({ status: 'confirmed', guestName: action.name, updatedAt: now })
+        .set({ status: 'confirmed', guestName: action.name, deadline: null, updatedAt: now })
         .where(eq(stayRequests.ref, request.ref))
       await addEvent(tx, request.ref, 'confirmed', now)
       return
@@ -436,12 +489,41 @@ export async function expireOffer(offerId: string, now = new Date()) {
   return result
 }
 
-/** Expires every overdue offer. Backs up the queue if a timer was lost. */
-export async function sweepExpiredOffers(now = new Date()) {
+/**
+ * Expires every overdue offer, in case a timer was lost, and closes accepted requests whose time to
+ * confirm has passed. One failure doesn't stop the rest. Returns how many requests moved on.
+ * `guestIds` limits it to those guests' requests, which the tests use to leave other data alone.
+ */
+export async function sweepExpiredOffers(now = new Date(), guestIds?: string[]) {
+  const theirs = guestIds && inArray(stayRequests.guestId, guestIds)
   const overdue = await db
     .select({ id: offers.id })
     .from(offers)
-    .where(and(eq(offers.outcome, 'pending'), lte(offers.deadline, now)))
-  for (const { id } of overdue) await expireOffer(id, now)
-  return overdue.length
+    .innerJoin(stayRequests, eq(stayRequests.ref, offers.requestRef))
+    .where(and(eq(offers.outcome, 'pending'), lte(offers.deadline, now), theirs))
+  let moved = 0
+  for (const { id } of overdue) {
+    try {
+      if ((await expireOffer(id, now)) === 'expired') moved++
+    } catch (error) {
+      console.error(`[sweep] offer ${id} failed:`, error)
+    }
+  }
+  const unconfirmed = await db
+    .select({ ref: stayRequests.ref })
+    .from(stayRequests)
+    .where(and(eq(stayRequests.status, 'accepted'), lte(stayRequests.deadline, now), theirs))
+  for (const { ref } of unconfirmed) {
+    try {
+      await db.transaction(async tx => {
+        const request = await lockRequest(tx, ref)
+        if (request?.status !== 'accepted' || !request.deadline || request.deadline > now) return
+        await lapse(tx, request, now)
+        moved++
+      })
+    } catch (error) {
+      console.error(`[sweep] request ${ref} failed:`, error)
+    }
+  }
+  return moved
 }

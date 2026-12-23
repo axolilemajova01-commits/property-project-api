@@ -7,13 +7,22 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { after, afterEach, before, describe, test } from 'node:test'
 import { eq, inArray, sql } from 'drizzle-orm'
-import type { StayDetails, StayRequest } from '../src/shared'
+import type { ManagedProperty, StayDetails, StayRequest } from '../src/shared'
 import { createSession, destroyAllSessions } from '../src/auth/sessions'
 import { sweepExpiredOffers, expireOffer } from '../src/bookings/service'
 import { addDays } from '../src/shared'
 import { todayInSouthAfrica } from '../src/bookings/validate'
 import { db, pool } from '../src/db/client'
-import { bookings, offers, properties, roomHolds, roomTypes, stayRequests, users } from '../src/db/schema'
+import {
+  auditLog,
+  bookings,
+  offers,
+  properties,
+  roomHolds,
+  roomTypes,
+  stayRequests,
+  users,
+} from '../src/db/schema'
 import { createOfferQueue, scheduleOfferExpiry, startOfferWorker } from '../src/jobs/offers'
 import { redis } from '../src/redis'
 import { buildServer } from '../src/server'
@@ -50,7 +59,6 @@ async function property(owner: Account, name: string, offsetKm: number, rooms = 
       name: `${name} ${run}`,
       city: 'Upington',
       type: 'Guesthouse',
-      categories: ['Comfort'],
       features: ['Parking'],
       latitude: upington.latitude + offsetKm / 111,
       longitude: upington.longitude,
@@ -84,7 +92,7 @@ const details = (overrides: Partial<StayDetails> = {}): StayDetails => ({
   ...overrides,
 })
 
-async function call(method: 'GET' | 'POST', url: string, who?: Account | string, body?: unknown) {
+async function call(method: 'GET' | 'POST' | 'PUT', url: string, who?: Account | string, body?: unknown) {
   const cookie = typeof who === 'string' ? who : who?.cookie
   const response = await app.inject({
     method,
@@ -104,7 +112,7 @@ const list = async (who: Account | string, view: string) =>
 
 /** Expires every pending offer, as if the response window had passed. Each call moves the clock on a day. */
 let clock = Date.now()
-const passDeadline = () => sweepExpiredOffers(new Date((clock += 24 * 60 * 60 * 1000)))
+const passDeadline = () => sweepExpiredOffers(new Date((clock += 24 * 60 * 60 * 1000)), madeUsers)
 
 before(async () => {
   await app.ready()
@@ -131,6 +139,8 @@ after(async () => {
   if (madeUsers.length) {
     // Requests made without test properties (no match) still need removing before their users.
     await db.delete(stayRequests).where(inArray(stayRequests.guestId, madeUsers))
+    await db.delete(auditLog).where(inArray(auditLog.actorId, madeUsers))
+    await db.delete(properties).where(inArray(properties.ownerId, madeUsers))
     await db.delete(users).where(inArray(users.id, madeUsers))
   }
   await app.close()
@@ -321,7 +331,7 @@ describe('booking flow', () => {
 
     // Middle Stay misses the deadline: the request goes to Farthest Stay.
     assert.equal(await passDeadline(), 1)
-    assert.equal(await sweepExpiredOffers(new Date(clock)), 0, 'expiring again does nothing')
+    assert.equal(await sweepExpiredOffers(new Date(clock), madeUsers), 0, 'expiring again does nothing')
     const guestView = (await list(guest, 'guest'))[0]
     assert.equal(guestView.provider?.name, names[2])
     assert.deepEqual(guestView.tried, names)
@@ -496,5 +506,126 @@ describe('booking flow', () => {
     const next = await account('guest')
     const nextRef = (await submit(next)).body.request.ref
     assert.equal((await act(owner, nextRef, { type: 'accept', provider: name })).status, 200)
+  })
+
+  test('a request is matched, priced and limited by rooms of its own category', async () => {
+    const guest = await account('guest')
+    const owner = await account('provider')
+    const name = await property(owner, 'Two Room Types', 1, 1, 950) // One Comfort room.
+    const id = madeProperties.at(-1)!
+    const money = { baseRateCents: 75000, minRateCents: 75000, maxRateCents: 75000 }
+    await db
+      .insert(roomTypes)
+      .values({ propertyId: id, name: 'Studio', category: 'Basic', capacity: 2, count: 3, ...money })
+
+    const comfort = (await submit(guest)).body.request
+    assert.equal(comfort.provider.rate, 950, 'priced from the Comfort room, not the cheaper Basic one')
+    assert.equal(comfort.room, 'Double')
+    assert.equal((await act(owner, comfort.ref, { type: 'accept', provider: name })).status, 200)
+    const second = (await submit(guest)).body.request
+    assert.equal(second.status, 'No match', 'the Basic rooms don’t count as Comfort space')
+    const basic = (await submit(guest, details({ category: 'Basic' }))).body.request
+    assert.equal(basic.provider.rate, 750)
+    assert.equal(basic.room, 'Studio')
+    assert.equal((await submit(guest, details({ category: 'Premium' }))).body.request.status, 'No match')
+
+    await act(guest, comfort.ref, { type: 'confirm', name: 'Room Guest' })
+    const [booking] = await db.select().from(bookings).where(eq(bookings.requestRef, comfort.ref))
+    assert.equal(booking.totalCents, 95000 * 3)
+  })
+
+  test('an acceptance the guest doesn’t confirm in time releases the rooms', async () => {
+    const guest = await account('guest')
+    const owner = await account('provider')
+    const name = await property(owner, 'Patient Lodge', 1, 1)
+    const ref = (await submit(guest)).body.request.ref
+    const accepted = (await act(owner, ref, { type: 'accept', provider: name })).body.request
+    assert.ok(accepted.deadline > Date.now(), 'the guest is given a time to confirm by')
+    await passDeadline()
+    await passDeadline()
+    const lapsed = (await list(guest, 'guest'))[0]
+    assert.equal(lapsed.status, 'Expired')
+    assert.equal((await db.select().from(roomHolds).where(eq(roomHolds.requestRef, ref))).length, 0)
+    assert.equal((await act(guest, ref, { type: 'confirm', name: 'Too Late' })).status, 409)
+
+    // Confirming late is refused even before the sweep has run.
+    const next = (await submit(guest)).body.request.ref
+    await act(owner, next, { type: 'accept', provider: name })
+    await db
+      .update(stayRequests)
+      .set({ deadline: new Date(Date.now() - 1000) })
+      .where(eq(stayRequests.ref, next))
+    assert.equal((await act(guest, next, { type: 'confirm', name: 'Too Late' })).status, 409)
+    assert.equal((await db.select().from(bookings).where(eq(bookings.requestRef, next))).length, 0)
+    assert.equal((await list(guest, 'guest'))[0].status, 'Expired')
+  })
+
+  test('a registered property takes bookings once reviewed, and blocked dates close it', async () => {
+    const guest = await account('guest')
+    const owner = await account('provider')
+    const stranger = await account('provider')
+    const admin = await account('admin')
+    const body = { name: `New Place ${run}`, city: 'upington', type: 'Lodge', features: ['Parking'] }
+    const room = {
+      name: 'Suite',
+      category: 'Comfort',
+      capacity: 2,
+      count: 1,
+      rate: 800,
+      minimum: 700,
+      maximum: 900,
+    }
+
+    assert.equal((await call('POST', '/properties', guest, body)).status, 403)
+    assert.equal((await call('GET', '/properties')).status, 401)
+    assert.equal((await call('POST', '/properties', owner, { ...body, city: 'Atlantis' })).status, 400)
+    const created = await call('POST', '/properties', owner, body)
+    assert.equal(created.status, 201)
+    const place = created.body.property as ManagedProperty
+    madeProperties.push(place.id)
+    assert.equal(place.status, 'Pending')
+    assert.equal(place.city, 'Upington')
+    const again = await call('POST', '/properties', stranger, { ...body, name: body.name.toUpperCase() })
+    assert.equal(again.status, 409)
+
+    const url = '/properties/' + place.id
+    assert.equal((await call('POST', url + '/rooms', stranger, room)).status, 404)
+    assert.equal((await call('POST', url + '/rooms', owner, { ...room, rate: 950 })).status, 400)
+    const added = await call('POST', url + '/rooms', owner, room)
+    assert.equal(added.status, 201)
+    const roomId = added.body.property.rooms[0].id
+
+    // Not offered until an admin has verified it.
+    assert.equal((await submit(guest)).body.request.status, 'No match')
+    assert.equal((await call('POST', url + '/decision', owner, { status: 'Verified' })).status, 403)
+    assert.equal((await call('POST', url + '/decision', admin, { status: 'Rejected' })).status, 400)
+    const asked = { status: 'More information requested', reason: 'Which road is it on?' }
+    assert.equal((await call('POST', url + '/decision', admin, asked)).status, 200)
+    const mine = (await call('GET', '/properties', owner)).body.properties as ManagedProperty[]
+    assert.equal(mine[0].note, asked.reason)
+    const edited = await call('PUT', url, owner, { ...body, description: 'On Main Road.' })
+    assert.equal(edited.body.property.status, 'Pending')
+    assert.equal((await call('POST', url + '/decision', admin, { status: 'Verified' })).status, 200)
+    assert.equal((await call('POST', url + '/decision', admin, { status: 'Verified' })).status, 409)
+    assert.equal((await call('PUT', url, owner, body)).status, 409, 'live details can’t skip review')
+    const audit = (await call('GET', '/properties/audit', admin)).body.entries
+    assert.equal(audit[0].property, body.name)
+
+    // A block closes the date for new requests, and for an offer that is already out.
+    const blocks = `${url}/rooms/${roomId}/blocks`
+    const night = addDays(start, 1)
+    const offered = (await submit(guest)).body.request
+    assert.equal(offered.provider.name, body.name)
+    assert.equal((await call('PUT', blocks, stranger, { date: night, blocked: true })).status, 404)
+    const blocked = await call('PUT', blocks, owner, { date: night, blocked: true })
+    assert.deepEqual(blocked.body.property.rooms[0].blocked, [night])
+    assert.equal((await act(owner, offered.ref, { type: 'accept', provider: body.name })).status, 409)
+    assert.equal((await submit(guest)).body.request.status, 'No match')
+    await call('PUT', blocks, owner, { date: night, blocked: false })
+    const reopened = (await submit(guest)).body.request
+    assert.equal((await act(owner, reopened.ref, { type: 'accept', provider: body.name })).status, 200)
+    const after = (await call('GET', '/properties', owner)).body.properties as ManagedProperty[]
+    assert.equal(after[0].rooms[0].taken[night], 1)
+    assert.deepEqual((await call('GET', '/properties', stranger)).body.properties, [])
   })
 })

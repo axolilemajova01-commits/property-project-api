@@ -1,9 +1,8 @@
 import { createSchema } from 'graphql-yoga'
 import { GraphQLError } from 'graphql'
-import { and, eq, inArray, isNotNull } from 'drizzle-orm'
 import { distanceKm, type Stay } from '../shared'
+import { loadListings } from '../bookings/inventory'
 import { db } from '../db/client'
-import { properties, roomTypes } from '../db/schema'
 import { redis } from '../redis'
 
 const typeDefs = /* GraphQL */ `
@@ -12,19 +11,30 @@ const typeDefs = /* GraphQL */ `
     redis: Boolean!
   }
 
+  "One kind of room at a property."
+  type RoomOption {
+    category: String!
+    capacity: Int!
+    count: Int!
+    "Per room per night, in rand."
+    rate: Float!
+  }
+
   "A verified property summarised for guest search. Matches the shared Stay type."
   type Stay {
     name: String!
     city: String!
     image: String
     type: String!
-    rate: Int!
+    "The cheapest room's nightly rate."
+    rate: Float!
     score: String
     text: String!
     features: [String!]!
     capacity: Int!
     rooms: Int!
     categories: [String!]!
+    roomTypes: [RoomOption!]!
     latitude: Float!
     longitude: Float!
     "Kilometres from the searched point, when one was given."
@@ -54,43 +64,9 @@ async function searchStays({ latitude, longitude, radiusKm }: Near): Promise<Sta
   if (radiusKm != null && !(radiusKm > 0 && radiusKm <= 500))
     throw new GraphQLError('Radius must be between 0 and 500 km.')
 
-  // Only verified properties with a known location can be matched.
-  const found = await db
-    .select()
-    .from(properties)
-    .where(
-      and(eq(properties.status, 'verified'), isNotNull(properties.latitude), isNotNull(properties.longitude)),
-    )
-  if (!found.length) return []
-  const rooms = await db
-    .select()
-    .from(roomTypes)
-    .where(
-      inArray(
-        roomTypes.propertyId,
-        found.map(p => p.id),
-      ),
-    )
-  const stays: Stay[] = found.map(property => {
-    const own = rooms.filter(room => room.propertyId === property.id)
-    const stay: Stay = {
-      name: property.name,
-      city: property.city,
-      image: property.image ?? '',
-      type: property.type,
-      rate: own.length ? Math.min(...own.map(room => room.baseRateCents)) / 100 : 0,
-      score: property.score ?? '',
-      text: property.description,
-      features: property.features,
-      capacity: Math.max(0, ...own.map(room => room.capacity)),
-      rooms: own.reduce((sum, room) => sum + room.count, 0),
-      categories: property.categories,
-      latitude: property.latitude!,
-      longitude: property.longitude!,
-    }
-    if (hasPoint) stay.distance = Math.round(distanceKm({ latitude, longitude }, stay) * 10) / 10
-    return stay
-  })
+  const stays = (await loadListings(db)).map(({ stay }): Stay =>
+    hasPoint ? { ...stay, distance: Math.round(distanceKm({ latitude, longitude }, stay) * 10) / 10 } : stay,
+  )
   if (!hasPoint) return stays.sort((a, b) => a.name.localeCompare(b.name))
   return stays
     .filter(stay => radiusKm == null || stay.distance! <= radiusKm)

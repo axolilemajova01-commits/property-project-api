@@ -29,6 +29,20 @@
       "when": 1796981995027,
       "tag": "0003_booking_columns",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1798011806429,
+      "tag": "0004_room_types_and_reviews",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1798011812023,
+      "tag": "0005_drop_property_categories",
+      "breakpoints": true
     }
   ]
 }

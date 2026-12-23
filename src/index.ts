@@ -21,11 +21,11 @@ const worker = startOfferWorker(async ({ offerId }) => {
   if (result === 'expired') app.log.info({ offerId }, 'Offer expired')
 })
 
-// A backstop for timers lost while Redis was down: expire anything overdue every 30 seconds.
+// Every 30 seconds: release accepted rooms nobody confirmed, and expire offers whose timer was lost.
 const sweep = async () => {
   try {
     const count = await sweepExpiredOffers()
-    if (count) app.log.info({ count }, 'Expired overdue offers')
+    if (count) app.log.info({ count }, 'Moved on overdue requests')
   } catch (error) {
     app.log.error(error, 'Offer sweep failed')
   }

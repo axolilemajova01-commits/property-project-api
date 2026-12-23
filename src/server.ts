@@ -4,6 +4,7 @@ import { createYoga } from 'graphql-yoga'
 import { authRoutes } from './auth/routes'
 import { bookingRoutes } from './bookings/routes'
 import { env } from './env'
+import { propertyRoutes } from './properties/routes'
 import { checkHealth, schema } from './graphql/schema'
 
 export function buildServer() {
@@ -33,6 +34,7 @@ export function buildServer() {
   app.register(cookie)
   app.register(authRoutes, { prefix: '/auth' })
   app.register(bookingRoutes, { prefix: '/bookings' })
+  app.register(propertyRoutes, { prefix: '/properties' })
 
   // Yoga reads multipart bodies itself.
   app.addContentTypeParser('multipart/form-data', {}, (_req, _payload, done) => done(null))

@@ -17,6 +17,7 @@ const statusLabel: Record<Row['status'], Status> = {
   confirmed: 'Confirmed',
   no_match: 'No match',
   cancelled: 'Cancelled',
+  expired: 'Expired',
 }
 
 const message = (kind: string, name: string) =>
@@ -30,6 +31,7 @@ const message = (kind: string, name: string) =>
     kept_original: 'No alternate accepted. The original match was kept.',
     no_match: 'No eligible providers remain for this request.',
     cancelled: 'Guest cancelled the request.',
+    lapsed: 'The guest did not confirm in time. The rooms were released.',
     confirmed: 'Guest confirmed the booking.',
     swap_requested: 'Guest requested a same-price swap.',
     swap_unavailable: 'No eligible alternate is available at the same price. The original match was kept.',
@@ -85,25 +87,37 @@ async function present(rows: Row[], view: View, owned: Set<string>): Promise<Sta
     const card = (id: string | null, rateCents?: number): Stay | undefined => {
       const listing: Listing | undefined = id ? listings.get(id) : undefined
       if (!listing) return undefined
-      const candidate = shortlist.find(c => c.propertyId === id)
+      const roomTypeId = offered.find(o => o.requestRef === row.ref && o.propertyId === id)?.roomTypeId
+      const candidate =
+        shortlist.find(c => c.roomTypeId === roomTypeId) ?? shortlist.find(c => c.propertyId === id)
       return {
         ...listing.stay,
-        rate: (rateCents ?? candidate?.rateCents ?? listing.rateCents) / 100,
+        rate:
+          rateCents === undefined && !candidate
+            ? listing.stay.rate
+            : (rateCents ?? candidate!.rateCents) / 100,
         distance: candidate?.distanceKm,
       }
     }
-    const accepted = row.status === 'accepted' || row.status === 'confirmed'
+    const accepted = ['accepted', 'confirmed', 'expired'].includes(row.status)
+    // A property is offered at most one room per request, so its offer says which.
+    const roomAt = (id: string | null) => {
+      const offer = offered.find(o => o.requestRef === row.ref && o.propertyId === id)
+      return offer && listings.get(offer.propertyId)?.rooms.find(room => room.id === offer.roomTypeId)?.name
+    }
     const sees = (id: string | null) => view !== 'property' || (id !== null && owned.has(id))
     const name = (id: string | null) => (sees(id) ? (card(id)?.name ?? 'A provider') : 'Another provider')
 
     let status = statusLabel[row.status]
     let provider = card(row.currentPropertyId, accepted ? (row.acceptedRateCents ?? undefined) : undefined)
     let fallback = card(row.fallbackPropertyId, row.acceptedRateCents ?? undefined)
+    let room = roomAt(row.currentPropertyId)
     let deadline = row.deadline?.getTime()
     if (view === 'property' && !sees(row.currentPropertyId)) {
       // This provider's property is the held original while the guest tries a swap: show it as theirs.
       status = 'Accepted'
       provider = fallback
+      room = roomAt(row.fallbackPropertyId)
       deadline = undefined
     }
     if (view === 'property') fallback = undefined // Providers never see the property kept in reserve.
@@ -126,7 +140,9 @@ async function present(rows: Row[], view: View, owned: Set<string>): Promise<Sta
       candidates:
         view === 'property'
           ? []
-          : shortlist.map(c => card(c.propertyId)).filter((stay): stay is Stay => Boolean(stay)),
+          : [...new Set(shortlist.map(c => c.propertyId))]
+              .map(id => card(id))
+              .filter((stay): stay is Stay => Boolean(stay)),
       tried: offered
         .filter(o => o.requestRef === row.ref && sees(o.propertyId))
         .map(o => card(o.propertyId)?.name)
@@ -136,6 +152,7 @@ async function present(rows: Row[], view: View, owned: Set<string>): Promise<Sta
         .filter(e => e.requestRef === row.ref)
         .map(e => ({ at: e.at.getTime(), message: message(e.kind, name(e.propertyId)) })),
     }
+    if (provider && room) request.room = room
     if (deadline !== undefined) request.deadline = deadline
     if (fallback) request.fallback = fallback
     if (row.guestName) request.guestName = row.guestName
@@ -167,7 +184,13 @@ export async function viewRequest(actor: Actor, view: View, ref: string) {
       (row.fallbackPropertyId && owned.has(row.fallbackPropertyId))
     if (!theirs) {
       const [presented] = await present([row], view, owned)
-      return { ...presented, status: statusLabel[row.status], provider: undefined, deadline: undefined }
+      return {
+        ...presented,
+        status: statusLabel[row.status],
+        provider: undefined,
+        room: undefined,
+        deadline: undefined,
+      }
     }
   }
   return (await present([row], view, owned))[0]
