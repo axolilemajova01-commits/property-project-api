@@ -4,7 +4,7 @@ import { fittingRooms, matchingStays, type StayDetails } from '../shared'
 import { db } from '../db/client'
 import { bookings, offers, properties, requestCandidates, requestEvents, stayRequests } from '../db/schema'
 import { env } from '../env'
-import { hasSpace, holdRooms, loadListings, nightsOf, releaseHolds, type Queryable } from './inventory'
+import { freeUnits, holdRooms, loadListings, nightsOf, releaseHolds, type Queryable } from './inventory'
 import type { ActionBody } from './validate'
 
 export type Actor = { userId: string; role: 'guest' | 'provider' | 'admin' }
@@ -94,7 +94,7 @@ async function nextCandidate(q: Queryable, request: Request, swapRateCents: numb
     if (!listing?.verified || offered.has(candidate.propertyId)) continue
     if (swapRateCents !== null && candidate.rateCents !== swapRateCents) continue
     const room = listing.rooms.find(item => item.id === candidate.roomTypeId)
-    if (room && (await hasSpace(q, room, nights, request.rooms, request.ref))) return candidate
+    if (room && (await freeUnits(q, room.id, nights)).length >= request.rooms) return candidate
   }
   return undefined
 }
@@ -331,7 +331,9 @@ export async function actOnRequest(actor: Actor, action: ActionBody, now = new D
         .for('update')
       const listing = (await loadListings(tx, [offer.propertyId]))[0]
       const room = listing?.rooms.find(item => item.id === offer.roomTypeId)
-      if (!listing?.verified || !room || !(await hasSpace(tx, room, nights, request.rooms, request.ref))) {
+      // Ntlo gives the guest the first free rooms. The provider can move them afterwards.
+      const units = room ? (await freeUnits(tx, room.id, nights)).slice(0, request.rooms) : []
+      if (!listing?.verified || !room || units.length < request.rooms) {
         await closeOfferAndAdvance(tx, request, offer.id, 'withdrawn', 'ineligible', now, effects)
         conflict = 'The rooms for these dates are no longer available.'
         return
@@ -343,9 +345,8 @@ export async function actOnRequest(actor: Actor, action: ActionBody, now = new D
       await holdRooms(tx, {
         ref: request.ref,
         propertyId: listing.id,
-        roomTypeId: room.id,
+        unitIds: units.map(unit => unit.id),
         nights,
-        rooms: request.rooms,
       })
       // A swap that worked: give back the original property's rooms.
       if (request.fallbackPropertyId) await releaseHolds(tx, request.ref, request.fallbackPropertyId)

@@ -6,7 +6,7 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { after, afterEach, before, describe, test } from 'node:test'
-import { eq, inArray, sql } from 'drizzle-orm'
+import { eq, inArray } from 'drizzle-orm'
 import type { ManagedProperty, StayDetails, StayRequest } from '../src/shared'
 import { createSession, destroyAllSessions } from '../src/auth/sessions'
 import { sweepExpiredOffers, expireOffer } from '../src/bookings/service'
@@ -20,6 +20,7 @@ import {
   properties,
   roomHolds,
   roomTypes,
+  roomUnits,
   stayRequests,
   users,
 } from '../src/db/schema'
@@ -66,17 +67,39 @@ async function property(owner: Account, name: string, offsetKm: number, rooms = 
     })
     .returning()
   madeProperties.push(created.id)
-  await db.insert(roomTypes).values({
-    propertyId: created.id,
-    name: 'Double',
-    category: 'Comfort',
-    capacity: 2,
-    count: rooms,
-    baseRateCents: rateRand * 100,
-    minRateCents: rateRand * 100,
-    maxRateCents: rateRand * 100,
-  })
+  await roomType(created.id, 'Double', 'Comfort', rooms, rateRand)
   return created.name
+}
+
+/** Adds a room type whose rooms are numbered from 101, or from `first`. */
+async function roomType(
+  propertyId: string,
+  name: string,
+  category: string,
+  count: number,
+  rateRand: number,
+  first = 101,
+) {
+  const cents = rateRand * 100
+  const [type] = await db
+    .insert(roomTypes)
+    .values({
+      propertyId,
+      name,
+      category,
+      capacity: 2,
+      baseRateCents: cents,
+      minRateCents: cents,
+      maxRateCents: cents,
+    })
+    .returning()
+  await db.insert(roomUnits).values(
+    Array.from({ length: count }, (_, i) => ({
+      propertyId,
+      roomTypeId: type.id,
+      number: String(first + i),
+    })),
+  )
 }
 
 const details = (overrides: Partial<StayDetails> = {}): StayDetails => ({
@@ -417,15 +440,8 @@ describe('booking flow', () => {
     const results = await Promise.all(refs.map(ref => act(owner, ref, { type: 'accept', provider: name })))
     assert.deepEqual(results.map(r => r.status).sort(), [200, 409])
 
-    const nights = await db
-      .select({ night: roomHolds.night, rooms: sql<number>`sum(${roomHolds.rooms})::int` })
-      .from(roomHolds)
-      .where(inArray(roomHolds.requestRef, refs))
-      .groupBy(roomHolds.night, roomHolds.propertyId)
-    assert.ok(
-      nights.every(row => Number(row.rooms) <= 1),
-      'never more than one room held per property and night',
-    )
+    const taken = await db.select().from(roomHolds).where(inArray(roomHolds.requestRef, refs))
+    assert.equal(taken.length, 3, 'one room for three nights, held once')
 
     // The loser went on to the backup property.
     const loser = refs[results.findIndex(r => r.status === 409)]
@@ -513,10 +529,7 @@ describe('booking flow', () => {
     const owner = await account('provider')
     const name = await property(owner, 'Two Room Types', 1, 1, 950) // One Comfort room.
     const id = madeProperties.at(-1)!
-    const money = { baseRateCents: 75000, minRateCents: 75000, maxRateCents: 75000 }
-    await db
-      .insert(roomTypes)
-      .values({ propertyId: id, name: 'Studio', category: 'Basic', capacity: 2, count: 3, ...money })
+    await roomType(id, 'Studio', 'Basic', 3, 750, 201)
 
     const comfort = (await submit(guest)).body.request
     assert.equal(comfort.provider.rate, 950, 'priced from the Comfort room, not the cheaper Basic one')
@@ -570,7 +583,7 @@ describe('booking flow', () => {
       name: 'Suite',
       category: 'Comfort',
       capacity: 2,
-      count: 1,
+      units: [{ number: '7' }],
       rate: 800,
       minimum: 700,
       maximum: 900,
@@ -594,6 +607,7 @@ describe('booking flow', () => {
     const added = await call('POST', url + '/rooms', owner, room)
     assert.equal(added.status, 201)
     const roomId = added.body.property.rooms[0].id
+    const unitIds = [added.body.property.rooms[0].units[0].id]
 
     // Not offered until an admin has verified it.
     assert.equal((await submit(guest)).body.request.status, 'No match')
@@ -616,16 +630,155 @@ describe('booking flow', () => {
     const night = addDays(start, 1)
     const offered = (await submit(guest)).body.request
     assert.equal(offered.provider.name, body.name)
-    assert.equal((await call('PUT', blocks, stranger, { date: night, blocked: true })).status, 404)
-    const blocked = await call('PUT', blocks, owner, { date: night, blocked: true })
-    assert.deepEqual(blocked.body.property.rooms[0].blocked, [night])
+    assert.equal(
+      (await call('PUT', blocks, stranger, { unitIds, from: night, to: night, blocked: true })).status,
+      404,
+    )
+    const blocked = await call('PUT', blocks, owner, { unitIds, from: night, to: night, blocked: true })
+    assert.deepEqual(blocked.body.property.rooms[0].units[0].blocked, [night])
     assert.equal((await act(owner, offered.ref, { type: 'accept', provider: body.name })).status, 409)
     assert.equal((await submit(guest)).body.request.status, 'No match')
-    await call('PUT', blocks, owner, { date: night, blocked: false })
+    await call('PUT', blocks, owner, { unitIds, from: night, to: night, blocked: false })
     const reopened = (await submit(guest)).body.request
     assert.equal((await act(owner, reopened.ref, { type: 'accept', provider: body.name })).status, 200)
     const after = (await call('GET', '/properties', owner)).body.properties as ManagedProperty[]
-    assert.equal(after[0].rooms[0].taken[night], 1)
+    assert.ok(after[0].rooms[0].units[0].stays[0].nights.includes(night))
     assert.deepEqual((await call('GET', '/properties', stranger)).body.properties, [])
+  })
+
+  /** A verified property, with ways to book it and look at its rooms. */
+  async function hotel(rooms: number) {
+    const guest = await account('guest')
+    const owner = await account('provider')
+    const name = await property(owner, 'Numbered Rooms', 1, rooms)
+    const url = '/properties/' + madeProperties.at(-1)
+    const look = async () =>
+      ((await call('GET', '/properties', owner)).body.properties as ManagedProperty[])[0].rooms[0]
+    const book = async (from: number, nights: number, count = 1) => {
+      const dates = { start: addDays(start, from), end: addDays(start, from + nights) }
+      const { ref } = (await submit(guest, details({ ...dates, rooms: count, guests: 2 }))).body.request
+      const accepted = await act(owner, ref, { type: 'accept', provider: name })
+      return { ref: ref as string, status: accepted.status, view: accepted.body.request as StayRequest }
+    }
+    const unit = async (number: string) => (await look()).units.find(item => item.number === number)!
+    const guestSees = async (ref: string) => (await list(guest, 'guest')).find(item => item.ref === ref)!
+    return { guest, owner, name, url, look, book, unit, guestSees }
+  }
+
+  test('a guest gets a numbered room, which nobody else can have on those nights', async () => {
+    const { guest, book, unit, guestSees } = await hotel(2)
+    const first = await book(0, 3)
+    assert.deepEqual(first.view.roomNumbers, ['101'], 'the property sees the room as soon as it accepts')
+    assert.equal((await guestSees(first.ref)).roomNumbers, undefined, 'the guest sees it after confirming')
+    const confirmed = await act(guest, first.ref, { type: 'confirm', name: 'Room Guest' })
+    assert.deepEqual(confirmed.body.request.roomNumbers, ['101'])
+    const [stay] = (await unit('101')).stays
+    assert.equal(stay.guestName, 'Room Guest')
+    assert.deepEqual(
+      stay.nights,
+      [0, 1, 2].map(day => addDays(start, day)),
+    )
+
+    assert.deepEqual((await book(1, 1)).view.roomNumbers, ['102'], 'an overlapping stay gets the other room')
+    const late = await submit(guest, details({ start: addDays(start, 1), end: addDays(start, 2) }))
+    assert.equal(late.body.request.status, 'No match', 'both rooms are taken that night')
+    assert.deepEqual((await book(3, 2)).view.roomNumbers, ['101'], 'free again on check-out day')
+    assert.deepEqual((await book(10, 2, 2)).view.roomNumbers, ['101', '102'], 'two rooms, two numbers')
+
+    // Even a mistake in the code couldn't give the room away twice.
+    const [held] = await db.select().from(roomHolds).where(eq(roomHolds.requestRef, first.ref))
+    const [other] = await db.select().from(stayRequests).where(eq(stayRequests.guestId, guest.id)).limit(1)
+    await assert.rejects(db.insert(roomHolds).values({ ...held, requestRef: other.ref }))
+  })
+
+  test('a stay is only accepted when one room is free for all of it', async () => {
+    const { guest, url, owner, look, book } = await hotel(2)
+    const [one, two] = (await look()).units
+    const blocks = `${url}/rooms/${(await look()).id}/blocks`
+    const close = (unitId: string, day: number) =>
+      call('PUT', blocks, owner, {
+        unitIds: [unitId],
+        from: addDays(start, day),
+        to: addDays(start, day),
+        blocked: true,
+      })
+    await close(one.id, 0)
+    await close(two.id, 1)
+    const across = await submit(guest, details({ end: addDays(start, 2) }))
+    assert.equal(across.body.request.status, 'No match', 'one room is free each night, but not the same one')
+    assert.deepEqual((await book(0, 1)).view.roomNumbers, ['102'])
+    assert.deepEqual((await book(1, 1)).view.roomNumbers, ['101'])
+  })
+
+  test('a provider can move a guest to another free room, and the guest is told', async () => {
+    const { guest, owner, url, book, unit, guestSees } = await hotel(3)
+    const stranger = await account('provider')
+    const stay = await book(0, 3)
+    const other = await book(2, 2)
+    assert.deepEqual(other.view.roomNumbers, ['102'])
+    const [a, b, c] = [await unit('101'), await unit('102'), await unit('103')]
+    const move = (who: Account, from: string, to: string) =>
+      call('PUT', `${url}/stays/${stay.ref}/room`, who, { from, to })
+
+    assert.equal((await move(stranger, a.id, c.id)).status, 404)
+    assert.equal((await move(guest, a.id, c.id)).status, 403)
+    assert.equal((await move(owner, a.id, b.id)).status, 409, '102 is taken on the last night')
+    assert.equal((await move(owner, c.id, b.id)).status, 409, 'the guest isn’t in 103')
+    assert.equal((await move(owner, a.id, c.id)).status, 200)
+    assert.equal((await unit('101')).stays.length, 0)
+    await act(guest, stay.ref, { type: 'confirm', name: 'Moving Guest' })
+    let view = await guestSees(stay.ref)
+    assert.deepEqual(view.roomNumbers, ['103'])
+    assert.ok(!view.history.some(event => event.message.includes('Room changed')), 'moved before confirming')
+    assert.equal((await move(owner, c.id, a.id)).status, 200)
+    view = await guestSees(stay.ref)
+    assert.deepEqual(view.roomNumbers, ['101'])
+    assert.equal(view.history.at(-1)?.message, 'Room changed from 103 to 101.')
+  })
+
+  test('rooms can be renumbered, added and closed, but not removed or closed under a guest', async () => {
+    const { owner, url, look, book, unit } = await hotel(2)
+    const type = await look()
+    const [one, two] = type.units
+    const save = (units: { id?: string; number: string }[]) =>
+      call('PUT', `${url}/rooms/${type.id}`, owner, {
+        name: type.name,
+        category: type.category,
+        capacity: type.capacity,
+        rate: type.rate,
+        minimum: type.minimum,
+        maximum: type.maximum,
+        units,
+      })
+    const { ref } = await book(0, 2)
+
+    const traded = await save([
+      { id: one.id, number: '102' },
+      { id: two.id, number: '101' },
+    ])
+    assert.equal(traded.status, 200, 'two rooms can trade numbers')
+    assert.equal((await unit('102')).stays[0].ref, ref, 'the guest stays in the same room')
+    assert.equal((await save([{ id: two.id, number: '101' }])).status, 409, 'the other room has a guest')
+    assert.equal((await save([{ number: '5' }, { number: '5' }])).status, 400)
+    assert.equal((await save([])).status, 400)
+    assert.equal((await save([{ id: randomUUID(), number: '9' }])).status, 409)
+    const grown = await save([{ id: one.id, number: '102' }, { number: '10' }, { number: '9' }])
+    assert.deepEqual(
+      grown.body.property.rooms[0].units.map((item: { number: string }) => item.number),
+      ['9', '10', '102'],
+    )
+    // The number of a removed room can be used again, but not one that is in use for another room type.
+    await roomType(url.split('/').at(-1)!, 'Studio', 'Basic', 1, 500, 101)
+    const clash = await save([{ id: one.id, number: '101' }])
+    assert.equal(clash.status, 409)
+    assert.match(clash.body.error, /already used for Studio/)
+
+    // Closing for a while skips the nights a guest has.
+    const blocks = `${url}/rooms/${type.id}/blocks`
+    const closing = { unitIds: [one.id], from: start, blocked: true }
+    assert.equal((await call('PUT', blocks, owner, { ...closing, to: addDays(start, 1) })).status, 409)
+    assert.equal((await call('PUT', blocks, owner, { ...closing, to: addDays(start, 3) })).status, 200)
+    assert.deepEqual((await unit('102')).blocked, [addDays(start, 2), addDays(start, 3)])
+    assert.equal((await call('PUT', blocks, owner, { ...closing, to: addDays(start, -1) })).status, 400)
   })
 })

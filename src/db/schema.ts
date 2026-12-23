@@ -1,3 +1,4 @@
+import { sql } from 'drizzle-orm'
 import {
   boolean,
   date,
@@ -87,7 +88,6 @@ export const roomTypes = pgTable(
     name: text('name').notNull(),
     category: text('category').notNull(),
     capacity: integer('capacity').notNull(),
-    count: integer('count').notNull(),
     baseRateCents: integer('base_rate_cents').notNull(),
     minRateCents: integer('min_rate_cents').notNull(),
     maxRateCents: integer('max_rate_cents').notNull(),
@@ -95,16 +95,40 @@ export const roomTypes = pgTable(
   table => [index('room_types_property_idx').on(table.propertyId)],
 )
 
-/** One row per room type and night that the provider has closed. */
-export const calendarBlocks = pgTable(
-  'calendar_blocks',
+/** The real rooms of a room type, each with the number on its door. */
+export const roomUnits = pgTable(
+  'room_units',
   {
+    id: uuid('id').primaryKey().defaultRandom(),
+    propertyId: uuid('property_id')
+      .notNull()
+      .references(() => properties.id, { onDelete: 'cascade' }),
     roomTypeId: uuid('room_type_id')
       .notNull()
       .references(() => roomTypes.id, { onDelete: 'cascade' }),
+    number: text('number').notNull(),
+    /** Set when the provider removes the room. The row stays so past stays keep their room number. */
+    removedAt: timestamp('removed_at', { withTimezone: true }),
+  },
+  table => [
+    index('room_units_room_type_idx').on(table.roomTypeId),
+    // A number belongs to one room at a property, whatever its type.
+    uniqueIndex('room_units_number_idx')
+      .on(table.propertyId, sql`lower(${table.number})`)
+      .where(sql`${table.removedAt} is null`),
+  ],
+)
+
+/** One row per room and night that the provider has closed. */
+export const calendarBlocks = pgTable(
+  'calendar_blocks',
+  {
+    roomUnitId: uuid('room_unit_id')
+      .notNull()
+      .references(() => roomUnits.id, { onDelete: 'cascade' }),
     date: date('date', { mode: 'string' }).notNull(),
   },
-  table => [primaryKey({ columns: [table.roomTypeId, table.date] })],
+  table => [primaryKey({ columns: [table.roomUnitId, table.date] })],
 )
 
 export const stayRequests = pgTable(
@@ -197,8 +221,8 @@ export const offers = pgTable(
 )
 
 /**
- * Rooms taken per room type and night, by an accepted request (a hold) or a confirmed booking.
- * The primary key stops one request holding the same night twice.
+ * The room a request has each night, once accepted (a hold) and after it is confirmed.
+ * The primary key makes it impossible to give a room to two people on the same night.
  */
 export const roomHolds = pgTable(
   'room_holds',
@@ -209,15 +233,14 @@ export const roomHolds = pgTable(
     propertyId: uuid('property_id')
       .notNull()
       .references(() => properties.id),
-    roomTypeId: uuid('room_type_id')
+    roomUnitId: uuid('room_unit_id')
       .notNull()
-      .references(() => roomTypes.id),
+      .references(() => roomUnits.id),
     night: date('night', { mode: 'string' }).notNull(),
-    rooms: integer('rooms').notNull(),
   },
   table => [
-    primaryKey({ columns: [table.requestRef, table.roomTypeId, table.night] }),
-    index('room_holds_room_night_idx').on(table.roomTypeId, table.night),
+    primaryKey({ columns: [table.roomUnitId, table.night] }),
+    index('room_holds_request_idx').on(table.requestRef),
   ],
 )
 
@@ -233,6 +256,8 @@ export const requestEvents = pgTable(
     kind: text('kind').notNull(),
     /** The property the event is about, if any. Hidden from other providers. */
     propertyId: uuid('property_id').references(() => properties.id),
+    /** Extra words for the message, e.g. '101 to 102' when a guest's room changed. */
+    detail: text('detail'),
   },
   table => [index('request_events_request_idx').on(table.requestRef)],
 )

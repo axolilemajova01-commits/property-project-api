@@ -48,7 +48,9 @@ Guests request a stay, the server offers it to one eligible provider at a time, 
 - `POST /bookings/:ref/actions` takes `accept`, `decline`, `cancel` or `swap` with the expected property name, or `confirm` with the guest's name.
 - Who is acting comes from the session. The server works out the shortlist, nightly rates, deadlines and totals (rate × nights × rooms, in cents), and ignores any the browser sends.
 - A request is matched to one room type in the chosen category, and all its rooms come from that type. That room sets the price and the availability.
-- Accepting takes a room hold for each night in the same transaction that rechecks availability, so two requests can't take the last room.
+- Every room has a number, unique at its property. Accepting gives the request real rooms in the same transaction that rechecks availability. A guest keeps one room for the whole stay, so a stay is only accepted when enough rooms are free on every night of it. A room is free again on check-out day.
+- `room_holds` has one row per room and night, and that pair is its primary key, so the database can't give a room to two people.
+- Providers see the room numbers once they accept. Guests see them once they confirm.
 - Each offer has a BullMQ job (`offer-<id>`) that expires it after `OFFER_RESPONSE_SECONDS` (default 300). A sweep every 30 seconds catches any timer that was lost. A late or repeated job does nothing.
 - After a property accepts, the guest has `CONFIRM_WINDOW_SECONDS` (default a day) to confirm, or until the check-in day ends if that is sooner. Then the request becomes Expired and the rooms are released.
 - Status codes: 401 not signed in, 403 wrong role or view, 404 not yours to see, 409 the request has moved on, 400 or 422 invalid input.
@@ -57,10 +59,11 @@ Guests request a stay, the server offers it to one eligible provider at a time, 
 
 Providers run their own properties and admins review them. The code is in `src/properties/`.
 
-- `GET /properties` lists a provider's own properties, or all of them for an admin, with rooms, blocked dates and rooms taken per night.
+- `GET /properties` lists a provider's own properties, or all of them for an admin, with room types and their rooms: each room's number, closed nights and guests.
 - `POST /properties` registers a property as Pending. Its location is the centre of the chosen town or suburb. `PUT /properties/:id` changes one that isn't verified yet and sends it back for review.
-- `POST /properties/:id/rooms` and `PUT /properties/:id/rooms/:roomId` save a room type. New prices apply to new requests only.
-- `PUT /properties/:id/rooms/:roomId/blocks` closes or reopens a room type for one night. Accepted stays are kept.
+- `POST /properties/:id/rooms` and `PUT /properties/:id/rooms/:roomId` save a room type and its list of rooms. A room keeps its `id` when its number changes, and one left out of the list is removed, unless a guest is booked in it. New prices apply to new requests only.
+- `PUT /properties/:id/rooms/:roomId/blocks` closes or reopens some of its rooms from one night to another. Nights a guest has are skipped.
+- `PUT /properties/:id/stays/:ref/room` moves a guest to another free room of the same type for the nights still to come. A confirmed guest sees the change in the request history.
 - `POST /properties/:id/decision` (admin) verifies, rejects or asks for more information. Decisions are recorded, and `GET /properties/audit` lists them.
 
 Only verified properties with at least one room are offered to guests.

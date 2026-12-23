@@ -3,6 +3,7 @@ import { z } from 'zod'
 import { badRequest, currentUser, fromOurSite } from '../auth/routes'
 import { underLimit } from '../auth/sessions'
 import { BookingError, type Actor } from '../bookings/service'
+import { stayRef } from '../bookings/validate'
 import {
   blockBody,
   decide,
@@ -10,6 +11,8 @@ import {
   editProperty,
   listAudit,
   listProperties,
+  moveBody,
+  moveStay,
   propertyBody,
   registerProperty,
   roomBody,
@@ -18,6 +21,7 @@ import {
 } from './service'
 
 type Ids = { Params: { id: string; roomId: string } }
+type StayIds = { Params: { id: string; ref: string } }
 
 /** Checks the session's role and that any ids in the address are real ids. Answers the request if not. */
 async function allow(request: FastifyRequest, reply: FastifyReply, roles: Actor['role'][]) {
@@ -30,8 +34,8 @@ async function allow(request: FastifyRequest, reply: FastifyReply, roles: Actor[
     void reply.status(403).send({ error: 'This isn’t available for your account.' })
     return undefined
   }
-  const ids = Object.values((request.params ?? {}) as Record<string, string>)
-  if (ids.some(id => !z.uuid().safeParse(id).success)) {
+  const ids = Object.entries((request.params ?? {}) as Record<string, string>)
+  if (ids.some(([name, id]) => !(name === 'ref' ? stayRef : z.uuid()).safeParse(id).success)) {
     void reply.status(404).send({ error: 'Property not found.' })
     return undefined
   }
@@ -103,6 +107,15 @@ export async function propertyRoutes(app: FastifyInstance) {
     const parsed = blockBody.safeParse(request.body)
     if (!parsed.success) return badRequest(reply, parsed.error)
     await setBlock(actor, request.params.id, request.params.roomId, parsed.data)
+    return one(actor, request.params.id)
+  })
+
+  app.put<StayIds>('/:id/stays/:ref/room', async (request, reply) => {
+    const actor = await allow(request, reply, ['provider'])
+    if (!actor) return reply
+    const parsed = moveBody.safeParse(request.body)
+    if (!parsed.success) return badRequest(reply, parsed.error)
+    await moveStay(actor, request.params.id, request.params.ref, parsed.data)
     return one(actor, request.params.id)
   })
 

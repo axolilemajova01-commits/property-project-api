@@ -24,6 +24,8 @@ export type StayRequest = StayDetails & {
   provider?: Stay
   /** The kind of room offered, e.g. "Garden Suite". */
   room?: string
+  /** The numbers of the rooms given to the guest. Guests see them once they have confirmed. */
+  roomNumbers?: string[]
   candidates: Stay[]
   tried: string[]
   /** When the provider must respond, or, once accepted, when the guest must confirm by. */

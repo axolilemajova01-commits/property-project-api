@@ -1,7 +1,7 @@
-import { and, eq, inArray, isNotNull, ne, sql } from 'drizzle-orm'
-import { addDays, type RoomOption, type Stay } from '../shared'
+import { and, eq, inArray, isNotNull, isNull } from 'drizzle-orm'
+import { addDays, byNumber, type RoomOption, type Stay } from '../shared'
 import { db } from '../db/client'
-import { calendarBlocks, properties, roomHolds, roomTypes } from '../db/schema'
+import { calendarBlocks, properties, roomHolds, roomTypes, roomUnits } from '../db/schema'
 
 /** The database, or an open transaction on it. */
 export type Queryable = typeof db | Parameters<Parameters<typeof db.transaction>[0]>[0]
@@ -44,6 +44,10 @@ export async function loadListings(q: Queryable, ids?: string[]): Promise<Listin
         found.map(p => p.id),
       ),
     )
+  const units = await loadUnits(
+    q,
+    rooms.map(room => room.id),
+  )
   const listings = found.map(property => {
     const own: ListingRoom[] = rooms
       .filter(room => room.propertyId === property.id)
@@ -52,7 +56,7 @@ export async function loadListings(q: Queryable, ids?: string[]): Promise<Listin
         name: room.name,
         category: room.category,
         capacity: room.capacity,
-        count: room.count,
+        count: units.filter(unit => unit.roomTypeId === room.id).length,
         rate: room.baseRateCents / 100,
         rateCents: room.baseRateCents,
       }))
@@ -88,57 +92,52 @@ export function nightsOf(start: string, end: string) {
   return nights
 }
 
-/**
- * Whether `rooms` of a room type are free on every night. Counts rooms held or booked by other
- * requests; a night the provider has blocked closes the room type completely. Call inside the
- * transaction that will take the hold, after locking the property row, so two requests can't both
- * take the last room.
- */
-export async function hasSpace(
-  q: Queryable,
-  room: { id: string; count: number },
-  nights: string[],
-  rooms: number,
-  exceptRef: string,
-) {
-  if (!nights.length || rooms > room.count) return false
-  const [blocked] = await q
-    .select({ date: calendarBlocks.date })
-    .from(calendarBlocks)
-    .where(and(eq(calendarBlocks.roomTypeId, room.id), inArray(calendarBlocks.date, nights)))
-    .limit(1)
-  if (blocked) return false
-  const held = await q
-    .select({ rooms: sql<number>`sum(${roomHolds.rooms})::int` })
-    .from(roomHolds)
-    .where(
-      and(
-        eq(roomHolds.roomTypeId, room.id),
-        inArray(roomHolds.night, nights),
-        ne(roomHolds.requestRef, exceptRef),
-      ),
-    )
-    .groupBy(roomHolds.night)
-  return held.every(night => night.rooms + rooms <= room.count)
+/** Every room in use of the given room types, in number order. */
+export async function loadUnits(q: Queryable, roomTypeIds: string[]) {
+  if (!roomTypeIds.length) return []
+  const units = await q
+    .select()
+    .from(roomUnits)
+    .where(and(inArray(roomUnits.roomTypeId, roomTypeIds), isNull(roomUnits.removedAt)))
+  return units.sort((a, b) => byNumber(a.number, b.number))
 }
 
-/** Takes the rooms for every night. The primary key makes a repeat a no-op, never a second hold. */
+/**
+ * The rooms of a type that are free on every one of the nights, in number order: not closed, and not
+ * held or booked. A guest keeps one room for the whole stay, so a room free only some nights doesn't
+ * count. Call inside the transaction that will take the hold, after locking the property row.
+ */
+export async function freeUnits(q: Queryable, roomTypeId: string, nights: string[]) {
+  const units = await loadUnits(q, [roomTypeId])
+  if (!units.length || !nights.length) return []
+  const ids = units.map(unit => unit.id)
+  const held = await q
+    .select({ id: roomHolds.roomUnitId })
+    .from(roomHolds)
+    .where(and(inArray(roomHolds.roomUnitId, ids), inArray(roomHolds.night, nights)))
+  const closed = await q
+    .select({ id: calendarBlocks.roomUnitId })
+    .from(calendarBlocks)
+    .where(and(inArray(calendarBlocks.roomUnitId, ids), inArray(calendarBlocks.date, nights)))
+  const unavailable = new Set([...held, ...closed].map(row => row.id))
+  return units.filter(unit => !unavailable.has(unit.id))
+}
+
+/** Gives the rooms to a request for every night. */
 export async function holdRooms(
   q: Queryable,
-  hold: { ref: string; propertyId: string; roomTypeId: string; nights: string[]; rooms: number },
+  hold: { ref: string; propertyId: string; unitIds: string[]; nights: string[] },
 ) {
-  await q
-    .insert(roomHolds)
-    .values(
+  await q.insert(roomHolds).values(
+    hold.unitIds.flatMap(roomUnitId =>
       hold.nights.map(night => ({
         requestRef: hold.ref,
         propertyId: hold.propertyId,
-        roomTypeId: hold.roomTypeId,
+        roomUnitId,
         night,
-        rooms: hold.rooms,
       })),
-    )
-    .onConflictDoNothing()
+    ),
+  )
 }
 
 /** Gives back a request's rooms, at one property or everywhere. */

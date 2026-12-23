@@ -84,13 +84,13 @@ export const submitBody = z.object({
   details: detailsShape,
 })
 
-const ref = z.string().regex(/^NT-[0-9A-F]{8}$/)
+export const stayRef = z.string().regex(/^NT-[0-9A-F]{8}$/)
 export const actionBody = z.discriminatedUnion('type', [
   z.object({
     type: z.enum(['accept', 'decline', 'swap', 'cancel']),
-    ref,
+    ref: stayRef,
     provider: z.string().trim().min(1).max(200),
   }),
-  z.object({ type: z.literal('confirm'), ref, name: z.string().trim().min(2).max(100) }),
+  z.object({ type: z.literal('confirm'), ref: stayRef, name: z.string().trim().min(2).max(100) }),
 ])
 export type ActionBody = z.infer<typeof actionBody>

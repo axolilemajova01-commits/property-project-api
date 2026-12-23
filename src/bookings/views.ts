@@ -1,7 +1,7 @@
 import { and, desc, eq, inArray, isNotNull, or } from 'drizzle-orm'
-import type { Stay, StayRequest, Status } from '../shared'
+import { byNumber, type Stay, type StayRequest, type Status } from '../shared'
 import { db } from '../db/client'
-import { offers, requestCandidates, requestEvents, stayRequests } from '../db/schema'
+import { offers, requestCandidates, requestEvents, roomHolds, roomUnits, stayRequests } from '../db/schema'
 import { loadListings, type Listing } from './inventory'
 import { ownedProperties, type Actor } from './service'
 
@@ -20,7 +20,7 @@ const statusLabel: Record<Row['status'], Status> = {
   expired: 'Expired',
 }
 
-const message = (kind: string, name: string) =>
+const message = (kind: string, name: string, detail: string | null) =>
   ({
     submitted: 'Guest submitted a stay request.',
     offered: `Request sent to ${name}.`,
@@ -33,6 +33,7 @@ const message = (kind: string, name: string) =>
     cancelled: 'Guest cancelled the request.',
     lapsed: 'The guest did not confirm in time. The rooms were released.',
     confirmed: 'Guest confirmed the booking.',
+    moved: `Room changed from ${detail}.`,
     swap_requested: 'Guest requested a same-price swap.',
     swap_unavailable: 'No eligible alternate is available at the same price. The original match was kept.',
   })[kind] ?? 'Request updated.'
@@ -71,10 +72,20 @@ async function visibleRefs(actor: Actor, view: View, owned: Set<string>) {
 async function present(rows: Row[], view: View, owned: Set<string>): Promise<StayRequest[]> {
   if (!rows.length) return []
   const refs = rows.map(row => row.ref)
-  const [candidates, offered, events] = await Promise.all([
+  const [candidates, offered, events, held] = await Promise.all([
     db.select().from(requestCandidates).where(inArray(requestCandidates.requestRef, refs)),
     db.select().from(offers).where(inArray(offers.requestRef, refs)).orderBy(offers.sentAt),
     db.select().from(requestEvents).where(inArray(requestEvents.requestRef, refs)).orderBy(requestEvents.id),
+    db
+      .select({
+        ref: roomHolds.requestRef,
+        propertyId: roomHolds.propertyId,
+        night: roomHolds.night,
+        number: roomUnits.number,
+      })
+      .from(roomHolds)
+      .innerJoin(roomUnits, eq(roomUnits.id, roomHolds.roomUnitId))
+      .where(inArray(roomHolds.requestRef, refs)),
   ])
   const propertyIds = new Set<string>()
   for (const row of candidates) propertyIds.add(row.propertyId)
@@ -108,16 +119,33 @@ async function present(rows: Row[], view: View, owned: Set<string>): Promise<Sta
     const sees = (id: string | null) => view !== 'property' || (id !== null && owned.has(id))
     const name = (id: string | null) => (sees(id) ? (card(id)?.name ?? 'A provider') : 'Another provider')
 
+    // The rooms on the last night: a guest who is moved mid-stay has a different room before that.
+    const numbersAt = (id: string | null) => {
+      const theirs = held.filter(hold => hold.ref === row.ref && hold.propertyId === id)
+      const last = theirs.reduce((latest, hold) => (hold.night > latest ? hold.night : latest), '')
+      return theirs
+        .filter(hold => hold.night === last)
+        .map(hold => hold.number)
+        .sort(byNumber)
+    }
+    // Room changes before the guest confirms are the property's business, as are those at another property.
+    const confirmedEvent = events.find(e => e.requestRef === row.ref && e.kind === 'confirmed')
+    const showsEvent = (e: (typeof events)[number]) =>
+      e.kind !== 'moved' ||
+      (view === 'guest' ? Boolean(confirmedEvent && e.id > confirmedEvent.id) : sees(e.propertyId))
+
     let status = statusLabel[row.status]
     let provider = card(row.currentPropertyId, accepted ? (row.acceptedRateCents ?? undefined) : undefined)
     let fallback = card(row.fallbackPropertyId, row.acceptedRateCents ?? undefined)
     let room = roomAt(row.currentPropertyId)
+    let numbers = numbersAt(row.currentPropertyId)
     let deadline = row.deadline?.getTime()
     if (view === 'property' && !sees(row.currentPropertyId)) {
       // This provider's property is the held original while the guest tries a swap: show it as theirs.
       status = 'Accepted'
       provider = fallback
       room = roomAt(row.fallbackPropertyId)
+      numbers = numbersAt(row.fallbackPropertyId)
       deadline = undefined
     }
     if (view === 'property') fallback = undefined // Providers never see the property kept in reserve.
@@ -149,10 +177,12 @@ async function present(rows: Row[], view: View, owned: Set<string>): Promise<Sta
         .filter((n): n is string => Boolean(n)),
       swapped: row.swapped,
       history: events
-        .filter(e => e.requestRef === row.ref)
-        .map(e => ({ at: e.at.getTime(), message: message(e.kind, name(e.propertyId)) })),
+        .filter(e => e.requestRef === row.ref && showsEvent(e))
+        .map(e => ({ at: e.at.getTime(), message: message(e.kind, name(e.propertyId), e.detail) })),
     }
     if (provider && room) request.room = room
+    if (provider && numbers.length && (view !== 'guest' || row.status === 'confirmed'))
+      request.roomNumbers = numbers
     if (deadline !== undefined) request.deadline = deadline
     if (fallback) request.fallback = fallback
     if (row.guestName) request.guestName = row.guestName
@@ -189,6 +219,7 @@ export async function viewRequest(actor: Actor, view: View, ref: string) {
         status: statusLabel[row.status],
         provider: undefined,
         room: undefined,
+        roomNumbers: undefined,
         deadline: undefined,
       }
     }

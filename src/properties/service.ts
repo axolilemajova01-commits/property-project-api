@@ -1,12 +1,23 @@
-import { and, asc, desc, eq, gte, inArray, ne, sql } from 'drizzle-orm'
+import { and, asc, desc, eq, gte, inArray, isNull, ne, sql } from 'drizzle-orm'
 import { z } from 'zod'
 import { addDays, amenities, categories, findPlace, propertyTypes } from '../shared'
-import type { AuditEntry, ManagedProperty, PropertyStatus } from '../shared'
-import type { Queryable } from '../bookings/inventory'
+import type { AuditEntry, ManagedProperty, PropertyStatus, RoomStay } from '../shared'
+import { freeUnits, loadUnits, nightsOf, type Queryable } from '../bookings/inventory'
 import { BookingError, type Actor } from '../bookings/service'
 import { realDate, todayInSouthAfrica } from '../bookings/validate'
 import { db } from '../db/client'
-import { auditLog, calendarBlocks, properties, roomHolds, roomTypes, users } from '../db/schema'
+import {
+  auditLog,
+  bookings,
+  calendarBlocks,
+  properties,
+  requestEvents,
+  roomHolds,
+  roomTypes,
+  roomUnits,
+  stayRequests,
+  users,
+} from '../db/schema'
 
 type StoredStatus = typeof properties.$inferSelect.status
 const statusLabel: Record<StoredStatus, PropertyStatus> = {
@@ -30,7 +41,24 @@ export const roomBody = z
     name: z.string().trim().min(1, 'Enter a room name.').max(100),
     category: z.enum(categories, 'Choose a room category.'),
     capacity: z.number().int().min(1).max(20),
-    count: z.number().int().min(1).max(500),
+    /** Every room of this type. A room keeps its id when its number changes; one left out is removed. */
+    units: z
+      .array(
+        z.object({
+          id: z.uuid().optional(),
+          number: z.string().trim().min(1, 'Give every room a number.').max(12, 'Keep room numbers short.'),
+        }),
+      )
+      .min(1, 'Add at least one room number.')
+      .max(100, 'A room type can have up to 100 rooms.')
+      .superRefine((units, context) => {
+        const seen = new Set<string>()
+        for (const { number } of units) {
+          if (seen.has(number.toLowerCase()))
+            context.addIssue({ code: 'custom', message: `Room ${number} is listed twice.` })
+          seen.add(number.toLowerCase())
+        }
+      }),
     rate: rand,
     minimum: rand,
     maximum: rand,
@@ -43,10 +71,20 @@ export const roomBody = z
     path: ['rate'],
     message: 'The nightly rate must be between the minimum and maximum.',
   })
-export const blockBody = z.object({
-  date: z.string().refine(realDate, 'Choose a real calendar date.'),
-  blocked: z.boolean(),
-})
+const realDay = z.string().refine(realDate, 'Choose a real calendar date.')
+export const blockBody = z
+  .object({
+    unitIds: z.array(z.uuid()).min(1).max(100),
+    /** The first and last night, both included. */
+    from: realDay,
+    to: realDay,
+    blocked: z.boolean(),
+  })
+  .refine(({ from, to }) => to >= from && to <= addDays(from, 365), {
+    path: ['to'],
+    message: 'The last night must be on or after the first, within a year.',
+  })
+export const moveBody = z.object({ from: z.uuid(), to: z.uuid() })
 export const decisionBody = z
   .object({
     status: z.enum(['Verified', 'Rejected', 'More information requested']),
@@ -81,24 +119,40 @@ export async function listProperties(actor: Actor, id?: string): Promise<Managed
     )
     .orderBy(asc(roomTypes.name))
   const from = addDays(todayInSouthAfrica(), -31)
-  const roomIds = rooms.map(room => room.id)
-  const [blocks, taken] = roomIds.length
+  const units = await loadUnits(
+    db,
+    rooms.map(room => room.id),
+  )
+  const unitIds = units.map(unit => unit.id)
+  const [blocks, held] = unitIds.length
     ? await Promise.all([
         db
           .select()
           .from(calendarBlocks)
-          .where(and(inArray(calendarBlocks.roomTypeId, roomIds), gte(calendarBlocks.date, from))),
+          .where(and(inArray(calendarBlocks.roomUnitId, unitIds), gte(calendarBlocks.date, from)))
+          .orderBy(asc(calendarBlocks.date)),
         db
           .select({
-            roomTypeId: roomHolds.roomTypeId,
+            unitId: roomHolds.roomUnitId,
             night: roomHolds.night,
-            rooms: sql<number>`sum(${roomHolds.rooms})::int`,
+            ref: roomHolds.requestRef,
+            guestName: bookings.guestName,
           })
           .from(roomHolds)
-          .where(and(inArray(roomHolds.roomTypeId, roomIds), gte(roomHolds.night, from)))
-          .groupBy(roomHolds.roomTypeId, roomHolds.night),
+          .leftJoin(bookings, eq(bookings.requestRef, roomHolds.requestRef))
+          .where(and(inArray(roomHolds.roomUnitId, unitIds), gte(roomHolds.night, from)))
+          .orderBy(asc(roomHolds.night)),
       ])
     : [[], []]
+  const blockedByUnit = Map.groupBy(blocks, block => block.roomUnitId)
+  const heldByUnit = Map.groupBy(held, hold => hold.unitId)
+  const staysIn = (unitId: string): RoomStay[] =>
+    [...Map.groupBy(heldByUnit.get(unitId) ?? [], hold => hold.ref)].map(([ref, holds]) => ({
+      ref,
+      guestName: holds[0].guestName ?? undefined,
+      confirmed: holds[0].guestName !== null,
+      nights: holds.map(hold => hold.night),
+    }))
   return found.map(property => ({
     id: property.id,
     name: property.name,
@@ -116,14 +170,17 @@ export async function listProperties(actor: Actor, id?: string): Promise<Managed
         name: room.name,
         category: room.category,
         capacity: room.capacity,
-        count: room.count,
         rate: room.baseRateCents / 100,
         minimum: room.minRateCents / 100,
         maximum: room.maxRateCents / 100,
-        blocked: blocks.filter(block => block.roomTypeId === room.id).map(block => block.date),
-        taken: Object.fromEntries(
-          taken.filter(hold => hold.roomTypeId === room.id).map(hold => [hold.night, hold.rooms]),
-        ),
+        units: units
+          .filter(unit => unit.roomTypeId === room.id)
+          .map(unit => ({
+            id: unit.id,
+            number: unit.number,
+            blocked: (blockedByUnit.get(unit.id) ?? []).map(block => block.date),
+            stays: staysIn(unit.id),
+          })),
       })),
   }))
 }
@@ -203,42 +260,163 @@ export async function saveRoom(
     name: input.name,
     category: input.category,
     capacity: input.capacity,
-    count: input.count,
     baseRateCents: input.rate * 100,
     minRateCents: input.minimum * 100,
     maxRateCents: input.maximum * 100,
   }
   await db.transaction(async tx => {
     await lockOwned(tx, actor, id)
-    if (!roomId) {
-      await tx.insert(roomTypes).values({ ...values, propertyId: id })
-      return
+    if (roomId) {
+      const updated = await tx
+        .update(roomTypes)
+        .set(values)
+        .where(and(eq(roomTypes.id, roomId), eq(roomTypes.propertyId, id)))
+        .returning({ id: roomTypes.id })
+      if (!updated.length) throw new BookingError(404, 'Room type not found.')
+    } else {
+      const [created] = await tx
+        .insert(roomTypes)
+        .values({ ...values, propertyId: id })
+        .returning({ id: roomTypes.id })
+      roomId = created.id
     }
-    const updated = await tx
-      .update(roomTypes)
-      .set(values)
-      .where(and(eq(roomTypes.id, roomId), eq(roomTypes.propertyId, id)))
-      .returning({ id: roomTypes.id })
-    if (!updated.length) throw new BookingError(404, 'Room not found.')
+    await saveUnits(tx, id, roomId, input.units)
   })
 }
 
-/** Closes or reopens a room type for one night. Stays already accepted for that night are kept. */
+/** Makes a room type's rooms match the list: adds, renumbers and removes. Call with the property locked. */
+async function saveUnits(
+  q: Queryable,
+  propertyId: string,
+  roomTypeId: string,
+  wanted: { id?: string; number: string }[],
+) {
+  const existing = await loadUnits(q, [roomTypeId])
+  const kept = new Set(wanted.map(unit => unit.id).filter(Boolean))
+  if (
+    kept.size !== wanted.filter(unit => unit.id).length ||
+    [...kept].some(id => !existing.some(unit => unit.id === id))
+  )
+    throw new BookingError(409, 'These rooms have changed. Close the form and open it again.')
+
+  const elsewhere = await q
+    .select({ number: roomUnits.number, type: roomTypes.name })
+    .from(roomUnits)
+    .innerJoin(roomTypes, eq(roomTypes.id, roomUnits.roomTypeId))
+    .where(
+      and(
+        eq(roomUnits.propertyId, propertyId),
+        ne(roomUnits.roomTypeId, roomTypeId),
+        isNull(roomUnits.removedAt),
+      ),
+    )
+  for (const { number } of wanted) {
+    const clash = elsewhere.find(unit => unit.number.toLowerCase() === number.toLowerCase())
+    if (clash) throw new BookingError(409, `Room ${number} is already used for ${clash.type}.`)
+  }
+
+  const removed = existing.filter(unit => !kept.has(unit.id))
+  if (removed.length) {
+    const ids = removed.map(unit => unit.id)
+    const [busy] = await q
+      .select({ id: roomHolds.roomUnitId })
+      .from(roomHolds)
+      .where(and(inArray(roomHolds.roomUnitId, ids), gte(roomHolds.night, todayInSouthAfrica())))
+      .limit(1)
+    if (busy) {
+      const number = removed.find(unit => unit.id === busy.id)!.number
+      throw new BookingError(409, `Room ${number} has a guest booked. Move them to another room first.`)
+    }
+    await q.update(roomUnits).set({ removedAt: new Date() }).where(inArray(roomUnits.id, ids))
+  }
+
+  const renumbered = wanted.filter(
+    unit => unit.id && existing.find(old => old.id === unit.id)!.number !== unit.number,
+  )
+  // Two rooms can trade numbers, so clear the old numbers before setting the new ones.
+  for (const unit of renumbered)
+    await q
+      .update(roomUnits)
+      .set({ number: 'changing ' + unit.id })
+      .where(eq(roomUnits.id, unit.id!))
+  for (const unit of renumbered)
+    await q.update(roomUnits).set({ number: unit.number }).where(eq(roomUnits.id, unit.id!))
+
+  const added = wanted.filter(unit => !unit.id)
+  if (added.length)
+    await q.insert(roomUnits).values(added.map(({ number }) => ({ propertyId, roomTypeId, number })))
+}
+
+/** Closes or reopens rooms of one type. Nights a guest already has in a room stay theirs and aren't closed. */
 export async function setBlock(actor: Actor, id: string, roomId: string, input: z.infer<typeof blockBody>) {
-  if (input.date < todayInSouthAfrica()) throw new BookingError(422, 'Past dates can’t be changed.')
+  if (input.from < todayInSouthAfrica()) throw new BookingError(422, 'Past dates can’t be changed.')
   await db.transaction(async tx => {
     await lockOwned(tx, actor, id)
-    const [room] = await tx
-      .select({ id: roomTypes.id })
-      .from(roomTypes)
-      .where(and(eq(roomTypes.id, roomId), eq(roomTypes.propertyId, id)))
-    if (!room) throw new BookingError(404, 'Room not found.')
-    if (input.blocked)
-      await tx.insert(calendarBlocks).values({ roomTypeId: roomId, date: input.date }).onConflictDoNothing()
-    else
+    const units = (await loadUnits(tx, [roomId])).filter(unit => unit.propertyId === id)
+    if (input.unitIds.some(unitId => !units.some(unit => unit.id === unitId)))
+      throw new BookingError(404, 'Room not found.')
+    const nights = nightsOf(input.from, addDays(input.to, 1))
+    if (!input.blocked) {
       await tx
         .delete(calendarBlocks)
-        .where(and(eq(calendarBlocks.roomTypeId, roomId), eq(calendarBlocks.date, input.date)))
+        .where(and(inArray(calendarBlocks.roomUnitId, input.unitIds), inArray(calendarBlocks.date, nights)))
+      return
+    }
+    const held = await tx
+      .select({ unitId: roomHolds.roomUnitId, night: roomHolds.night })
+      .from(roomHolds)
+      .where(and(inArray(roomHolds.roomUnitId, input.unitIds), inArray(roomHolds.night, nights)))
+    const taken = new Set(held.map(hold => hold.unitId + hold.night))
+    const closing = input.unitIds.flatMap(roomUnitId =>
+      nights.filter(date => !taken.has(roomUnitId + date)).map(date => ({ roomUnitId, date })),
+    )
+    if (!closing.length) throw new BookingError(409, 'A guest is booked in on every one of those nights.')
+    await tx.insert(calendarBlocks).values(closing).onConflictDoNothing()
+  })
+}
+
+/**
+ * Moves a guest from one room to another of the same type, for the nights still to come. Nights
+ * already slept stay on the old room.
+ */
+export async function moveStay(actor: Actor, id: string, ref: string, input: z.infer<typeof moveBody>) {
+  await db.transaction(async tx => {
+    // Same lock order as accepting an offer: the request, then the property.
+    const [request] = await tx.select().from(stayRequests).where(eq(stayRequests.ref, ref)).for('update')
+    await lockOwned(tx, actor, id)
+    const upcoming = await tx
+      .select({ night: roomHolds.night })
+      .from(roomHolds)
+      .where(
+        and(
+          eq(roomHolds.requestRef, ref),
+          eq(roomHolds.propertyId, id),
+          eq(roomHolds.roomUnitId, input.from),
+          gte(roomHolds.night, todayInSouthAfrica()),
+        ),
+      )
+    if (!request || !upcoming.length)
+      throw new BookingError(409, 'This guest no longer has that room. Check the latest details.')
+    const nights = upcoming.map(hold => hold.night)
+    const [from] = await tx.select().from(roomUnits).where(eq(roomUnits.id, input.from))
+    const to = (await freeUnits(tx, from.roomTypeId, nights)).find(unit => unit.id === input.to)
+    if (!to) throw new BookingError(409, 'That room isn’t free for the whole stay. Choose another one.')
+    await tx
+      .update(roomHolds)
+      .set({ roomUnitId: to.id })
+      .where(
+        and(
+          eq(roomHolds.requestRef, ref),
+          eq(roomHolds.roomUnitId, from.id),
+          inArray(roomHolds.night, nights),
+        ),
+      )
+    await tx.insert(requestEvents).values({
+      requestRef: ref,
+      kind: 'moved',
+      propertyId: id,
+      detail: `${from.number} to ${to.number}`,
+    })
   })
 }
 

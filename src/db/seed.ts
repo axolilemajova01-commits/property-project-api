@@ -2,7 +2,7 @@
 import { and, eq, isNull } from 'drizzle-orm'
 import { hashPassword } from '../auth/password'
 import { db, pool } from './client'
-import { properties, roomTypes, users } from './schema'
+import { properties, roomTypes, roomUnits, users } from './schema'
 
 const sampleUsers = [
   { name: 'Ntlo Administrator', email: 'admin@example.test', role: 'admin' as const },
@@ -14,7 +14,7 @@ type SampleRoom = {
   name: string
   category: string
   capacity: number
-  count: number
+  numbers: string[]
   rate: number
   min: number
   max: number
@@ -44,8 +44,24 @@ const sampleProperties: {
     longitude: 28.238,
     status: 'verified',
     rooms: [
-      { name: 'Garden Suite', category: 'Comfort', capacity: 2, count: 2, rate: 950, min: 950, max: 1300 },
-      { name: 'Olive Studio', category: 'Basic', capacity: 2, count: 2, rate: 750, min: 750, max: 1000 },
+      {
+        name: 'Garden Suite',
+        category: 'Comfort',
+        capacity: 2,
+        numbers: ['101', '102'],
+        rate: 950,
+        min: 950,
+        max: 1300,
+      },
+      {
+        name: 'Olive Studio',
+        category: 'Basic',
+        capacity: 2,
+        numbers: ['201', '202'],
+        rate: 750,
+        min: 750,
+        max: 1000,
+      },
     ],
   },
 ]
@@ -73,18 +89,23 @@ for (const { rooms, ...property } of sampleProperties) {
       .where(and(eq(properties.name, property.name), isNull(properties.latitude)))
     continue
   }
-  await db.insert(roomTypes).values(
-    rooms.map(room => ({
-      propertyId: inserted.id,
-      name: room.name,
-      category: room.category,
-      capacity: room.capacity,
-      count: room.count,
-      baseRateCents: room.rate * 100,
-      minRateCents: room.min * 100,
-      maxRateCents: room.max * 100,
-    })),
-  )
+  for (const room of rooms) {
+    const [type] = await db
+      .insert(roomTypes)
+      .values({
+        propertyId: inserted.id,
+        name: room.name,
+        category: room.category,
+        capacity: room.capacity,
+        baseRateCents: room.rate * 100,
+        minRateCents: room.min * 100,
+        maxRateCents: room.max * 100,
+      })
+      .returning({ id: roomTypes.id })
+    await db
+      .insert(roomUnits)
+      .values(room.numbers.map(number => ({ propertyId: inserted.id, roomTypeId: type.id, number })))
+  }
 }
 
 console.log('Seed data loaded.')

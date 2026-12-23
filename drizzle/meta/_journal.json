@@ -43,6 +43,20 @@
       "when": 1798011812023,
       "tag": "0005_drop_property_categories",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1798059210196,
+      "tag": "0006_room_numbers",
+      "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1798059213550,
+      "tag": "0007_drop_room_counts",
+      "breakpoints": true
     }
   ]
 }
