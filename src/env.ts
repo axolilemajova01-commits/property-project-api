@@ -6,6 +6,8 @@ const schema = z.object({
   DATABASE_URL: z.string().url(),
   REDIS_URL: z.string().url(),
   WEB_ORIGIN: z.string().url().default('http://localhost:5173'),
+  /** The folder that uploaded photos are saved in. */
+  PHOTO_DIR: z.string().min(1).default('./uploads'),
   /** How long a provider has to respond to an offer. */
   OFFER_RESPONSE_SECONDS: z.coerce.number().int().min(5).max(86400).default(300),
   /** How long a guest has to confirm after a property accepts, or until the check-in day ends if sooner. */

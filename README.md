@@ -64,9 +64,16 @@ Providers run their own properties and admins review them. The code is in `src/p
 - `POST /properties/:id/rooms` and `PUT /properties/:id/rooms/:roomId` save a room type and its list of rooms. A room keeps its `id` when its number changes, and one left out of the list is removed, unless a guest is booked in it. New prices apply to new requests only.
 - `PUT /properties/:id/rooms/:roomId/blocks` closes or reopens some of its rooms from one night to another. Nights a guest has are skipped.
 - `PUT /properties/:id/stays/:ref/room` moves a guest to another free room of the same type for the nights still to come. A confirmed guest sees the change in the request history.
-- `POST /properties/:id/decision` (admin) verifies, rejects or asks for more information. Decisions are recorded, and `GET /properties/audit` lists them.
+- `POST /properties/:id/photos` adds one photo, sent as the raw file in the request body (JPG, PNG or WebP, up to 10 MB). Add `?room=<room type id>` for a photo of a room type. `PUT /properties/:id/photos/order` sets the order, main photo first. `DELETE /properties/:id/photos/:photoId` removes one; admins can also do this, and it is recorded.
+- `POST /properties/:id/decision` (admin) verifies, rejects or asks for more information. A property needs a photo before it can be verified. Decisions are recorded, and `GET /properties/audit` lists them.
 
 Only verified properties with at least one room are offered to guests.
+
+## Photos
+
+The code is in `src/photos/`. Uploads are checked, turned upright and saved as WebP in two sizes, which drops hidden details such as the GPS location. `GET /media/<id>.webp` and `/media/<id>-small.webp` serve them.
+
+Files are kept in the folder set by `PHOTO_DIR` (default `./uploads`, not in git), so back it up along with the database. Many hosts wipe local files on each deploy: before going live, change `src/photos/storage.ts` to use cloud storage.
 
 ## Shared code
 

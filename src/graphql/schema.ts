@@ -13,18 +13,23 @@ const typeDefs = /* GraphQL */ `
 
   "One kind of room at a property."
   type RoomOption {
+    name: String!
     category: String!
     capacity: Int!
     count: Int!
     "Per room per night, in rand."
     rate: Float!
+    photos: [String!]!
   }
 
   "A verified property summarised for guest search. Matches the shared Stay type."
   type Stay {
+    id: ID!
     name: String!
     city: String!
+    "The main photo. Empty when the property has none."
     image: String
+    photos: [String!]!
     type: String!
     "The cheapest room's nightly rate."
     rate: Float!

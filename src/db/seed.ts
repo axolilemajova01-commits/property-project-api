@@ -2,7 +2,7 @@
 import { and, eq, isNull } from 'drizzle-orm'
 import { hashPassword } from '../auth/password'
 import { db, pool } from './client'
-import { properties, roomTypes, roomUnits, users } from './schema'
+import { properties, propertyPhotos, roomTypes, roomUnits, users } from './schema'
 
 const sampleUsers = [
   { name: 'Ntlo Administrator', email: 'admin@example.test', role: 'admin' as const },
@@ -75,7 +75,7 @@ await db
   .where(isNull(users.passwordHash))
 const owner = await db.query.users.findFirst({ where: (u, { eq }) => eq(u.email, 'olive@example.test') })
 
-for (const { rooms, ...property } of sampleProperties) {
+for (const { rooms, image, ...property } of sampleProperties) {
   const [inserted] = await db
     .insert(properties)
     .values({ ...property, ownerId: owner?.id })
@@ -89,6 +89,7 @@ for (const { rooms, ...property } of sampleProperties) {
       .where(and(eq(properties.name, property.name), isNull(properties.latitude)))
     continue
   }
+  await db.insert(propertyPhotos).values({ propertyId: inserted.id, position: 0, sampleUrl: image })
   for (const room of rooms) {
     const [type] = await db
       .insert(roomTypes)

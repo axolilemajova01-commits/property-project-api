@@ -64,7 +64,6 @@ export const properties = pgTable(
     city: text('city').notNull(),
     type: text('type').notNull(),
     description: text('description').notNull().default(''),
-    image: text('image'),
     score: text('score'),
     features: text('features').array().notNull().default([]),
     // Where the property is. Guest search measures distance from the searched place to here.
@@ -93,6 +92,24 @@ export const roomTypes = pgTable(
     maxRateCents: integer('max_rate_cents').notNull(),
   },
   table => [index('room_types_property_idx').on(table.propertyId)],
+)
+
+/** Photos of a property, or of one of its room types. The lowest position is the main photo. */
+export const propertyPhotos = pgTable(
+  'property_photos',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    propertyId: uuid('property_id')
+      .notNull()
+      .references(() => properties.id, { onDelete: 'cascade' }),
+    /** None when the photo is of the property as a whole. */
+    roomTypeId: uuid('room_type_id').references(() => roomTypes.id, { onDelete: 'cascade' }),
+    position: integer('position').notNull(),
+    /** Only for the sample property: a picture that comes with the web app instead of an uploaded file. */
+    sampleUrl: text('sample_url'),
+    createdAt: createdAt(),
+  },
+  table => [index('property_photos_property_idx').on(table.propertyId, table.position)],
 )
 
 /** The real rooms of a room type, each with the number on its door. */

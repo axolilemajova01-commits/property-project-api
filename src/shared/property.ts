@@ -17,6 +17,7 @@ export type RoomUnit = {
   blocked: string[]
   stays: RoomStay[]
 }
+export type ManagedPhoto = { id: string; url: string }
 /** A room type, e.g. "Garden Suite", and its rooms. */
 export type PropertyRoom = {
   id: string
@@ -29,13 +30,15 @@ export type PropertyRoom = {
   maximum: number
   /** In number order. */
   units: RoomUnit[]
+  photos: ManagedPhoto[]
 }
 export type ManagedProperty = {
   id: string
   name: string
   city: string
   type: string
-  image: string
+  /** Photos of the property as a whole, main one first. */
+  photos: ManagedPhoto[]
   description: string
   features: string[]
   status: PropertyStatus
@@ -48,10 +51,20 @@ export type AuditEntry = {
   at: number
   actor: string
   property: string
-  status: PropertyStatus
+  status: PropertyStatus | 'Photo removed'
   reason?: string
 }
 /** Orders room numbers the way people read them: 2 before 10, and 9A before 9B. */
 const numberOrder = new Intl.Collator('en', { numeric: true, sensitivity: 'base' })
 export const byNumber = (a: string, b: string) => numberOrder.compare(a, b)
+/** Upload rules. The form checks them first, and the API again. */
+export const photoLimits = {
+  perProperty: 10,
+  perRoom: 5,
+  maxBytes: 10 * 1024 * 1024,
+  /** The longest side must be at least this many pixels. */
+  minSide: 800,
+  maxPixels: 60_000_000,
+  types: ['image/jpeg', 'image/png', 'image/webp'],
+}
 export const propertyTypes = ['Guesthouse', 'Lodge', 'Hotel', 'Bed and breakfast', 'Apartment']

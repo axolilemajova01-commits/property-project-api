@@ -57,6 +57,13 @@
       "when": 1798059213550,
       "tag": "0007_drop_room_counts",
       "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1798060103540,
+      "tag": "0008_property_photos",
+      "breakpoints": true
     }
   ]
 }

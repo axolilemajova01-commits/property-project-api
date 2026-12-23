@@ -5,8 +5,10 @@
  */
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
+import { readdir, rm } from 'node:fs/promises'
 import { after, afterEach, before, describe, test } from 'node:test'
 import { eq, inArray } from 'drizzle-orm'
+import sharp from 'sharp'
 import type { ManagedProperty, StayDetails, StayRequest } from '../src/shared'
 import { createSession, destroyAllSessions } from '../src/auth/sessions'
 import { sweepExpiredOffers, expireOffer } from '../src/bookings/service'
@@ -115,7 +117,12 @@ const details = (overrides: Partial<StayDetails> = {}): StayDetails => ({
   ...overrides,
 })
 
-async function call(method: 'GET' | 'POST' | 'PUT', url: string, who?: Account | string, body?: unknown) {
+async function call(
+  method: 'GET' | 'POST' | 'PUT' | 'DELETE',
+  url: string,
+  who?: Account | string,
+  body?: unknown,
+) {
   const cookie = typeof who === 'string' ? who : who?.cookie
   const response = await app.inject({
     method,
@@ -125,6 +132,19 @@ async function call(method: 'GET' | 'POST' | 'PUT', url: string, who?: Account |
   })
   return { status: response.statusCode, body: response.json(), headers: response.headers }
 }
+
+/** Uploads a file the way the web app does: one photo as the request body. */
+async function upload(who: Account, propertyId: string, file: Buffer, room?: string, type = 'image/jpeg') {
+  const response = await app.inject({
+    method: 'POST',
+    url: `/properties/${propertyId}/photos` + (room ? '?room=' + room : ''),
+    headers: { cookie: who.cookie, 'content-type': type },
+    payload: file,
+  })
+  return { status: response.statusCode, body: response.json() }
+}
+const picture = (width = 1000, height = 700) =>
+  sharp({ create: { width, height, channels: 3, background: '#7a9' } })
 
 const submit = (guest: Account, stay = details(), key = randomUUID()) =>
   call('POST', '/bookings', guest, { type: 'submit', key, details: stay })
@@ -167,6 +187,7 @@ after(async () => {
     await db.delete(users).where(inArray(users.id, madeUsers))
   }
   await app.close()
+  await rm(process.env.PHOTO_DIR!, { recursive: true, force: true })
   await Promise.allSettled([pool.end(), redis.quit()])
 })
 
@@ -619,6 +640,9 @@ describe('booking flow', () => {
     assert.equal(mine[0].note, asked.reason)
     const edited = await call('PUT', url, owner, { ...body, description: 'On Main Road.' })
     assert.equal(edited.body.property.status, 'Pending')
+    const unseen = await call('POST', url + '/decision', admin, { status: 'Verified' })
+    assert.equal(unseen.status, 409, 'nothing is approved without a photo')
+    assert.equal((await upload(owner, place.id, await picture().jpeg().toBuffer())).status, 201)
     assert.equal((await call('POST', url + '/decision', admin, { status: 'Verified' })).status, 200)
     assert.equal((await call('POST', url + '/decision', admin, { status: 'Verified' })).status, 409)
     assert.equal((await call('PUT', url, owner, body)).status, 409, 'live details can’t skip review')
@@ -780,5 +804,85 @@ describe('booking flow', () => {
     assert.equal((await call('PUT', blocks, owner, { ...closing, to: addDays(start, 3) })).status, 200)
     assert.deepEqual((await unit('102')).blocked, [addDays(start, 2), addDays(start, 3)])
     assert.equal((await call('PUT', blocks, owner, { ...closing, to: addDays(start, -1) })).status, 400)
+  })
+
+  test('a provider adds, orders and removes photos, and guests see them', async () => {
+    const { guest, owner, url, look } = await hotel(1)
+    const id = url.split('/').at(-1)!
+    const admin = await account('admin')
+    const stranger = await account('provider')
+    const room = await look()
+    // A phone photo: held sideways, with the place it was taken hidden inside.
+    const phone = await picture(2400, 1800)
+      .withExif({ IFD3: { GPSLatitudeRef: 'S', GPSLatitude: '25/1 44/1 0/1' } })
+      .withMetadata({ orientation: 6 })
+      .jpeg()
+      .toBuffer()
+    assert.ok((await sharp(phone).metadata()).exif)
+
+    assert.equal((await upload(stranger, id, phone)).status, 404)
+    assert.equal((await upload(guest, id, phone)).status, 403)
+    assert.equal((await upload(admin, id, phone)).status, 403)
+    assert.equal((await upload({ id: '', cookie: '' }, id, phone)).status, 401)
+    const first = await upload(owner, id, phone)
+    assert.equal(first.status, 201)
+    const url1 = first.body.property.photos[0].url as string
+    const served = await app.inject({ url: url1 })
+    assert.equal(served.headers['content-type'], 'image/webp')
+    const info = await sharp(served.rawPayload).metadata()
+    assert.deepEqual([info.width, info.height], [1200, 1600], 'shrunk and turned upright')
+    assert.equal(info.exif, undefined, 'the hidden location is gone')
+    const small = await app.inject({ url: url1.replace('.webp', '-small.webp') })
+    assert.equal((await sharp(small.rawPayload).metadata()).height, 640)
+
+    const png = await picture().png().toBuffer()
+    await upload(owner, id, png, undefined, 'image/png')
+    const inRoom = await upload(owner, id, await picture().webp().toBuffer(), room.id, 'image/webp')
+    assert.equal(inRoom.body.property.rooms[0].photos.length, 1)
+    const [a, b] = inRoom.body.property.photos as { id: string; url: string }[]
+    const reorder = (photoIds: string[]) =>
+      call('PUT', url + '/photos/order', owner, { roomId: null, photoIds })
+    assert.equal((await reorder([b.id])).status, 409, 'the whole list is needed')
+    assert.equal((await reorder([b.id, a.id])).status, 200)
+
+    const offered = (await submit(guest)).body.request as StayRequest
+    assert.equal(offered.provider?.image, b.url, 'the first photo is the main one')
+    assert.deepEqual(offered.provider?.photos, [b.url, a.url])
+    assert.equal(offered.provider?.roomTypes[0].photos.length, 1)
+
+    // Removing: not by others, not the last one while guests can see the property, and the file goes too.
+    const remove = (who: Account, photo: string) => call('DELETE', `${url}/photos/${photo}`, who)
+    assert.equal((await remove(stranger, a.id)).status, 404)
+    assert.equal((await remove(guest, a.id)).status, 403)
+    assert.equal((await remove(owner, a.id)).status, 200)
+    assert.equal((await app.inject({ url: a.url })).statusCode, 404)
+    assert.equal((await remove(owner, b.id)).status, 409)
+    assert.equal((await remove(admin, b.id)).status, 200)
+    const audit = (await call('GET', '/properties/audit', admin)).body.entries
+    assert.equal(audit[0].status, 'Photo removed')
+  })
+
+  test('files that aren’t suitable photos are refused and leave nothing behind', async () => {
+    const { owner, url, look } = await hotel(1)
+    const id = url.split('/').at(-1)!
+    const files = async () => (await readdir(process.env.PHOTO_DIR!).catch(() => [])).length
+    const before = await files()
+    const svg = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="900" height="900"></svg>')
+    const good = await picture().jpeg().toBuffer()
+    assert.equal((await upload(owner, id, Buffer.from('not a photo'))).status, 400)
+    assert.equal((await upload(owner, id, svg)).status, 400, 'an SVG named as a JPG')
+    assert.equal((await upload(owner, id, svg, undefined, 'image/svg+xml')).status, 415)
+    assert.equal((await upload(owner, id, good.subarray(0, 900))).status, 400, 'cut off part-way')
+    assert.equal((await upload(owner, id, await picture(400, 300).jpeg().toBuffer())).status, 400)
+    assert.equal((await upload(owner, id, Buffer.alloc(10 * 1024 * 1024 + 1))).status, 413)
+    assert.equal((await upload(owner, id, good, randomUUID())).status, 404, 'no such room type')
+    assert.equal((await app.inject({ url: '/media/..%2F..%2F.env' })).statusCode, 404)
+    assert.equal(await files(), before)
+
+    const room = (await look()).id
+    const results = await Promise.all(Array.from({ length: 7 }, () => upload(owner, id, good, room)))
+    assert.equal(results.filter(result => result.status === 201).length, 5, 'five photos for a room type')
+    assert.equal(results.filter(result => result.status === 409).length, 2)
+    assert.equal(await files(), before + 10)
   })
 })

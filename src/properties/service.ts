@@ -4,6 +4,7 @@ import { addDays, amenities, categories, findPlace, propertyTypes } from '../sha
 import type { AuditEntry, ManagedProperty, PropertyStatus, RoomStay } from '../shared'
 import { freeUnits, loadUnits, nightsOf, type Queryable } from '../bookings/inventory'
 import { BookingError, type Actor } from '../bookings/service'
+import { loadPhotos, photoUrl } from '../photos/load'
 import { realDate, todayInSouthAfrica } from '../bookings/validate'
 import { db } from '../db/client'
 import {
@@ -11,6 +12,7 @@ import {
   bookings,
   calendarBlocks,
   properties,
+  propertyPhotos,
   requestEvents,
   roomHolds,
   roomTypes,
@@ -153,12 +155,20 @@ export async function listProperties(actor: Actor, id?: string): Promise<Managed
       confirmed: holds[0].guestName !== null,
       nights: holds.map(hold => hold.night),
     }))
+  const photos = await loadPhotos(
+    db,
+    found.map(property => property.id),
+  )
+  const photosOf = (propertyId: string, roomTypeId: string | null) =>
+    photos
+      .filter(photo => photo.propertyId === propertyId && photo.roomTypeId === roomTypeId)
+      .map(photo => ({ id: photo.id, url: photoUrl(photo) }))
   return found.map(property => ({
     id: property.id,
     name: property.name,
     city: property.city,
     type: property.type,
-    image: property.image ?? '',
+    photos: photosOf(property.id, null),
     description: property.description,
     features: property.features,
     status: statusLabel[property.status],
@@ -181,12 +191,13 @@ export async function listProperties(actor: Actor, id?: string): Promise<Managed
             blocked: (blockedByUnit.get(unit.id) ?? []).map(block => block.date),
             stays: staysIn(unit.id),
           })),
+        photos: photosOf(property.id, room.id),
       })),
   }))
 }
 
 /** Locks one of the provider's properties, so changes to it and accepted offers take turns. */
-async function lockOwned(q: Queryable, actor: Actor, id: string) {
+export async function lockOwned(q: Queryable, actor: Actor, id: string) {
   const [property] = await q
     .select()
     .from(properties)
@@ -427,6 +438,15 @@ export async function decide(actor: Actor, id: string, input: z.infer<typeof dec
     if (!property) throw new BookingError(404, 'Property not found.')
     if (property.status !== 'pending' && property.status !== 'info_requested')
       throw new BookingError(409, 'This property has already been reviewed.')
+    if (input.status === 'Verified') {
+      const [photo] = await tx
+        .select({ id: propertyPhotos.id })
+        .from(propertyPhotos)
+        .where(and(eq(propertyPhotos.propertyId, id), isNull(propertyPhotos.roomTypeId)))
+        .limit(1)
+      if (!photo)
+        throw new BookingError(409, 'This property needs at least one photo before it can be approved.')
+    }
     const status = (
       { Verified: 'verified', Rejected: 'rejected', 'More information requested': 'info_requested' } as const
     )[input.status]
@@ -443,17 +463,17 @@ export async function decide(actor: Actor, id: string, input: z.infer<typeof dec
   })
 }
 
-/** Property decisions, newest first. */
+/** Property decisions and photos removed by an admin, newest first. */
 export async function listAudit(): Promise<AuditEntry[]> {
   const rows = await db
     .select({ id: auditLog.id, at: auditLog.at, actor: users.name, details: auditLog.details })
     .from(auditLog)
     .leftJoin(users, eq(users.id, auditLog.actorId))
-    .where(eq(auditLog.action, 'property.review'))
+    .where(inArray(auditLog.action, ['property.review', 'property.photo_removed']))
     .orderBy(desc(auditLog.id))
     .limit(200)
   return rows.map(row => {
-    const details = row.details as { property: string; status: PropertyStatus; reason?: string }
+    const details = row.details as { property: string; status: AuditEntry['status']; reason?: string }
     return { id: row.id, at: row.at.getTime(), actor: row.actor ?? 'Administrator', ...details }
   })
 }

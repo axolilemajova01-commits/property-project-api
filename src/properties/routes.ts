@@ -3,6 +3,8 @@ import { z } from 'zod'
 import { badRequest, currentUser, fromOurSite } from '../auth/routes'
 import { underLimit } from '../auth/sessions'
 import { BookingError, type Actor } from '../bookings/service'
+import { addPhoto, orderBody, orderPhotos, removePhoto } from '../photos/service'
+import { photoLimits } from '../shared'
 import { stayRef } from '../bookings/validate'
 import {
   blockBody,
@@ -21,6 +23,7 @@ import {
 } from './service'
 
 type Ids = { Params: { id: string; roomId: string } }
+type PhotoIds = { Params: { id: string; photoId: string } }
 type StayIds = { Params: { id: string; ref: string } }
 
 /** Checks the session's role and that any ids in the address are real ids. Answers the request if not. */
@@ -119,6 +122,52 @@ export async function propertyRoutes(app: FastifyInstance) {
     return one(actor, request.params.id)
   })
 
+  // Photos arrive one at a time as the raw file, so there is nothing to unpack or write to disk first.
+  app.addContentTypeParser(
+    photoLimits.types,
+    { parseAs: 'buffer', bodyLimit: photoLimits.maxBytes },
+    (_request, body, done) => done(null, body),
+  )
+  app.post<Ids & { Querystring: { room?: string } }>(
+    '/:id/photos',
+    {
+      bodyLimit: photoLimits.maxBytes,
+      // Turns strangers away before reading the file.
+      onRequest: async (request, reply) => {
+        const actor = await allow(request, reply, ['provider'])
+        if (!actor) return reply
+        if (!(await underLimit('photos:' + actor.userId, 200, 60 * 60)))
+          return reply.status(429).send({ error: 'Too many photos at once. Try again later.' })
+      },
+    },
+    async (request, reply) => {
+      const actor = await allow(request, reply, ['provider'])
+      if (!actor) return reply
+      const room = z.uuid().optional().safeParse(request.query.room)
+      if (!room.success) return reply.status(404).send({ error: 'Room type not found.' })
+      if (!Buffer.isBuffer(request.body))
+        return reply.status(400).send({ error: 'Choose a JPG, PNG or WebP photo.' })
+      await addPhoto(actor, request.params.id, room.data ?? null, request.body)
+      return reply.status(201).send(await one(actor, request.params.id))
+    },
+  )
+
+  app.put<Ids>('/:id/photos/order', async (request, reply) => {
+    const actor = await allow(request, reply, ['provider'])
+    if (!actor) return reply
+    const parsed = orderBody.safeParse(request.body)
+    if (!parsed.success) return badRequest(reply, parsed.error)
+    await orderPhotos(actor, request.params.id, parsed.data)
+    return one(actor, request.params.id)
+  })
+
+  app.delete<PhotoIds>('/:id/photos/:photoId', async (request, reply) => {
+    const actor = await allow(request, reply, ['provider', 'admin'])
+    if (!actor) return reply
+    await removePhoto(actor, request.params.id, request.params.photoId)
+    return one(actor, request.params.id)
+  })
+
   app.post<Ids>('/:id/decision', async (request, reply) => {
     const actor = await allow(request, reply, ['admin'])
     if (!actor) return reply
@@ -128,7 +177,11 @@ export async function propertyRoutes(app: FastifyInstance) {
     return one(actor, request.params.id)
   })
 
-  app.setErrorHandler((error, request, reply) => {
+  app.setErrorHandler((error: Error & { code?: string }, request, reply) => {
+    if (error.code === 'FST_ERR_CTP_BODY_TOO_LARGE')
+      return reply.status(413).send({ error: 'That photo is over 10 MB. Choose a smaller one.' })
+    if (error.code === 'FST_ERR_CTP_INVALID_MEDIA_TYPE')
+      return reply.status(415).send({ error: 'Use a JPG, PNG or WebP photo.' })
     if (error instanceof BookingError) return reply.status(error.status).send({ error: error.message })
     throw error
   })
