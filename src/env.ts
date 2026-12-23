@@ -6,6 +6,8 @@ const schema = z.object({
   DATABASE_URL: z.string().url(),
   REDIS_URL: z.string().url(),
   WEB_ORIGIN: z.string().url().default('http://localhost:5173'),
+  /** How many proxies sit in front of the API. Sign-in limits need it to see each visitor's own address. */
+  TRUST_PROXY: z.coerce.number().int().min(0).max(10).default(0),
   /** The folder that uploaded photos are saved in. */
   PHOTO_DIR: z.string().min(1).default('./uploads'),
   /** How long a provider has to respond to an offer. */

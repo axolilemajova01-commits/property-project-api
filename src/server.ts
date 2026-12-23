@@ -13,8 +13,10 @@ import { loadPlaces } from './shared'
 // Requests and properties are checked against the full list of places.
 await loadPlaces()
 
-export function buildServer() {
+export function buildServer({ proxies = env.TRUST_PROXY } = {}) {
   const app = Fastify({
+    // Only believe X-Forwarded-For as far as our own proxies wrote it; a visitor can fake the rest.
+    trustProxy: (_address, hop) => hop < proxies,
     logger: {
       level: { production: 'info', test: 'warn', development: 'debug' }[env.NODE_ENV],
       // Log the process id but not the machine's name.

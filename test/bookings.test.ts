@@ -985,6 +985,21 @@ describe('booking flow', () => {
     assert.equal((await cancel(other, tomorrow)).status, 200)
   })
 
+  test('visitors are told apart behind a proxy, and cannot fake their address', async () => {
+    const ip = async (proxies: number) => {
+      const server = buildServer({ proxies })
+      server.get('/ip', async request => ({ ip: request.ip }))
+      const response = await server.inject({
+        url: '/ip',
+        headers: { 'x-forwarded-for': '1.1.1.1, 203.0.113.7' },
+      })
+      await server.close()
+      return response.json().ip
+    }
+    assert.equal(await ip(0), '127.0.0.1', 'the header is ignored when reached directly')
+    assert.equal(await ip(1), '203.0.113.7', 'only the address our proxy added counts')
+  })
+
   test('admins hear about new properties, owners about decisions, and each reads their own', async () => {
     const admin = await account('admin')
     const owner = await account('provider')

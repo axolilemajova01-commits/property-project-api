@@ -91,6 +91,10 @@ Guests search and properties register with a place from `src/shared/places.ts` (
 
 Edit `src/db/schema.ts`, run `npm run db:generate` to create a migration in `drizzle/`, then run `npm run db:migrate`.
 
+## Behind a proxy
+
+Most hosts put a proxy in front of the API. Set `TRUST_PROXY` to how many there are (usually `1`). Left at `0` behind a proxy, every visitor seems to share one address, so one person's failed logins could lock everyone out. Set too high, visitors could fake their address and dodge the limits.
+
 ## Deploying apart from the web app
 
 Set `WEB_ORIGIN` to the web app's address; CORS allows it with credentials. Keep both on the same site (for example `ntlo.co.za` and `api.ntlo.co.za`) so the SameSite=Lax session cookie is sent, and set `VITE_API_URL` and `VITE_GRAPHQL_URL` in ntlo-web to the API's address.
